@@ -166,12 +166,18 @@ enum Commands {
         /// Create/use this release version without prompting (e.g. 0.4.1)
         #[arg(long)]
         version: Option<String>,
+        /// Explicit source commit SHA (for configs without a local git checkout)
+        #[arg(long)]
+        sha: Option<String>,
         /// Take the target's deploy lock even if another run holds it
         #[arg(long)]
         force: bool,
         /// Skip every service's `soak:` window (the checks still run once)
         #[arg(long)]
         no_soak: bool,
+        /// Emit NDJSON deploy and rollback events on stdout
+        #[arg(long)]
+        json: bool,
     },
     /// Run only the verify checks
     Verify {
@@ -319,8 +325,10 @@ fn run(cli: &Cli) -> Result<i32> {
             dry_run,
             yes,
             version,
+            sha,
             force,
             no_soak,
+            json,
         } => cmd_deploy(
             args,
             service,
@@ -328,12 +336,14 @@ fn run(cli: &Cli) -> Result<i32> {
             false,
             *yes,
             version.as_deref(),
+            sha.as_deref(),
             *force,
             *no_soak,
+            *json,
         ),
-        Commands::Verify { service } => {
-            cmd_deploy(args, service, false, true, true, None, false, true)
-        }
+        Commands::Verify { service } => cmd_deploy(
+            args, service, false, true, true, None, None, false, true, false,
+        ),
         Commands::Status { service, json } => cmd_readback(args, service, Readback::Status, *json),
         Commands::History {
             service,
@@ -1681,6 +1691,52 @@ fn enter_release_copy(
     Ok(Some((copy, release_config)))
 }
 
+fn version_announced_explicit(config: &config::Config, sha: &str) -> version::DeployVersion {
+    let from = config
+        .versioning
+        .as_ref()
+        .and_then(|r| r.version_from.as_deref());
+    let v = version::resolve_explicit_sha(from, sha);
+    ui::phase("Versioning");
+    ui::detail(format!("deploy version: {}", v.id));
+    ui::detail(v.describe());
+    v
+}
+
+fn deploy_outcome_json(v: &version::DeployVersion, outcome: &exec::Outcome) -> serde_json::Value {
+    let rollback_steps: Vec<serde_json::Value> = outcome
+        .rollback_steps
+        .iter()
+        .map(|s| {
+            let restored: std::collections::BTreeMap<String, String> = s
+                .restored_services
+                .iter()
+                .map(|(k, val)| (secrets::redact::scrub(k), secrets::redact::scrub(val)))
+                .collect();
+            serde_json::json!({
+                "label": secrets::redact::scrub(&s.label),
+                "ok": s.ok,
+                "restored_services": restored,
+                "detail": s.detail.as_deref().map(secrets::redact::scrub),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "event": "deploy.outcome",
+        "ok": outcome.ok,
+        "deploy_id": secrets::redact::scrub(&v.id),
+        "release": secrets::redact::scrub(&v.release_display()),
+        "sha": secrets::redact::scrub(&v.git.sha),
+        "cli_version": env!("CARGO_PKG_VERSION"),
+        "failed_step": outcome.failed_step.as_deref().map(secrets::redact::scrub),
+        "interrupted": outcome.interrupted,
+        "abandoned": outcome.abandoned,
+        "rolled_back": outcome.rolled_back,
+        "rollback_failed": outcome.rollback_failed,
+        "rollback_steps": rollback_steps,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_deploy(
     explicit: ConfigArgs<'_>,
@@ -1689,9 +1745,16 @@ fn cmd_deploy(
     verify_only: bool,
     assume_yes: bool,
     version_arg: Option<&str>,
+    sha_arg: Option<&str>,
     force_lock: bool,
     no_soak: bool,
+    json: bool,
 ) -> Result<i32> {
+    if let Some(sha) = sha_arg {
+        if !version::valid_explicit_sha(sha) {
+            anyhow::bail!("--sha must be a 7- to 64-character hex commit SHA (got '{sha}')");
+        }
+    }
     ui::banner();
     let timer = ui::Timer::start();
     let (config, path) = load_announced(explicit)?;
@@ -1710,7 +1773,9 @@ fn cmd_deploy(
     // this checkout is in; from here on `config` is the commit's own, files are
     // read from `build_root`, and secrets and git from `root`. The copy lives
     // until this function returns, after the deploy lock is given back.
-    let built_from = if verify_only {
+    // An explicit `--sha` supplies the commit directly (typically without a
+    // local git checkout), so no local source export is created.
+    let built_from = if verify_only || sha_arg.is_some() {
         None
     } else {
         release_commit(&config, &root, version_arg)
@@ -1741,7 +1806,7 @@ fn cmd_deploy(
         .map(|c: &source::Export| c.root.clone())
         .unwrap_or_else(|| root.clone());
 
-    if !dry_run && !verify_only {
+    if !dry_run && !verify_only && sha_arg.is_none() {
         let commit = built_from.as_ref().map_or("", |c| c.sha.as_str());
         if let Err(reason) = version::release_gate(
             &root,
@@ -1756,7 +1821,16 @@ fn cmd_deploy(
         }
     }
 
-    let v = version_announced(&config, &root, built_from.as_ref().map(|c| c.sha.as_str()));
+    let v = match sha_arg {
+        Some(sha) => {
+            let v = version_announced_explicit(&config, sha);
+            match version_arg {
+                Some(wanted) => v.with_release(wanted.to_string(), "argument"),
+                None => v,
+            }
+        }
+        None => version_announced(&config, &root, built_from.as_ref().map(|c| c.sha.as_str())),
+    };
     let tag_cfg = config.versioning.as_ref().and_then(|r| r.tag.as_ref());
     // `verify` ships nothing, so it needs no release of its own: it checks
     // whatever is live, on any commit, tagged or not.
@@ -1890,7 +1964,19 @@ fn cmd_deploy(
     }
     let (release_plan, after_tag_plan): (Vec<_>, Vec<_>) =
         plan.into_iter().partition(|service| !service.after_tag);
-    let outcome = exec::execute(&release_plan, &config.targets, dry_run, Some(&held))?;
+    let non_interactive = assume_yes || json;
+    let mut json_sink = exec::NdjsonSink::new(std::io::stdout());
+    let mut noop_sink = exec::NoopSink;
+    let sink: &mut dyn exec::EventSink = if json { &mut json_sink } else { &mut noop_sink };
+    let outcome = exec::execute_with_options(
+        &release_plan,
+        &config.targets,
+        dry_run,
+        Some(&held),
+        non_interactive,
+        json,
+        sink,
+    )?;
 
     if outcome.ok {
         // Tag what shipped, if configured. Only after success, and never on a
@@ -1927,6 +2013,18 @@ fn cmd_deploy(
                 if !dry_run {
                     notifications::send(&config, &root, &v, "failed", Some("release tag"));
                 }
+                if json {
+                    let tag_fail = exec::Outcome {
+                        ok: false,
+                        rolled_back: 0,
+                        rollback_failed: 0,
+                        failed_step: Some("release tag".to_string()),
+                        interrupted: false,
+                        abandoned: false,
+                        rollback_steps: Vec::new(),
+                    };
+                    json_sink.emit(&deploy_outcome_json(&v, &tag_fail));
+                }
                 return Ok(1);
             }
             ui::phase(if dry_run {
@@ -1934,7 +2032,15 @@ fn cmd_deploy(
             } else {
                 "After tag"
             });
-            let finalized = exec::execute(&after_tag_plan, &config.targets, dry_run, Some(&held))?;
+            let finalized = exec::execute_with_options(
+                &after_tag_plan,
+                &config.targets,
+                dry_run,
+                Some(&held),
+                non_interactive,
+                json,
+                sink,
+            )?;
             if !finalized.ok {
                 ui::phase("Failed");
                 ui::note(if finalized.interrupted {
@@ -1951,6 +2057,9 @@ fn cmd_deploy(
                         "failed",
                         finalized.failed_step.as_deref(),
                     );
+                }
+                if json {
+                    json_sink.emit(&deploy_outcome_json(&v, &finalized));
                 }
                 return Ok(1);
             }
@@ -1971,6 +2080,9 @@ fn cmd_deploy(
         ui::detail(format!("release:        {}", v.release_display()));
         if !verify_only && !dry_run {
             notifications::send(&config, &root, &v, "succeeded", None);
+        }
+        if json {
+            json_sink.emit(&deploy_outcome_json(&v, &outcome));
         }
         Ok(0)
     } else {
@@ -2008,6 +2120,9 @@ fn cmd_deploy(
         ui::note(format!("elapsed {}", timer.elapsed()));
         if !verify_only && !dry_run {
             notifications::send(&config, &root, &v, "failed", outcome.failed_step.as_deref());
+        }
+        if json {
+            json_sink.emit(&deploy_outcome_json(&v, &outcome));
         }
         Ok(1)
     }
@@ -2718,7 +2833,9 @@ fn cmd_fleet(
                 yes,
                 force,
                 ..
-            } => cmd_deploy(each, service, *dry_run, false, *yes, None, *force, false),
+            } => cmd_deploy(
+                each, service, *dry_run, false, *yes, None, None, *force, false, false,
+            ),
             FleetAction::Status { service } => cmd_readback_with_summary(
                 each,
                 service,

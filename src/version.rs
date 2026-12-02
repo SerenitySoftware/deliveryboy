@@ -300,6 +300,27 @@ pub fn resolve_at(root: &Path, release_from: Option<&str>, commit: &str) -> Depl
     identify(git_info_at(root, commit), release_from)
 }
 
+/// Whether an explicit `--sha` argument is a valid 7- to 64-character hex
+/// commit SHA.
+pub fn valid_explicit_sha(sha: &str) -> bool {
+    (7..=64).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Both identities when the caller supplies the source commit SHA explicitly
+/// (`--sha`), without requiring a local git checkout.
+pub fn resolve_explicit_sha(release_from: Option<&str>, sha: &str) -> DeployVersion {
+    let short_sha = sha[..7.min(sha.len())].to_string();
+    let git = GitInfo {
+        sha: sha.to_string(),
+        short_sha,
+        tag: None,
+        branch: None,
+        commit_count: 0,
+        dirty: false,
+    };
+    identify(git, Some(release_from.unwrap_or("commit")))
+}
+
 fn identify(git: GitInfo, release_from: Option<&str>) -> DeployVersion {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

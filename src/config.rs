@@ -96,6 +96,10 @@ pub struct SshAuth {
     /// `StrictHostKeyChecking` value (yes | no | accept-new).
     #[serde(default)]
     pub strict_host_key_checking: Option<String>,
+    /// Per-run known_hosts file (`UserKnownHostsFile`). Enforces strict
+    /// host-key pinning (`StrictHostKeyChecking=yes`, `GlobalKnownHostsFile=/dev/null`).
+    #[serde(default)]
+    pub known_hosts: Option<String>,
     /// ProxyJump host (`-J`), for a bastion.
     #[serde(default)]
     pub jump: Option<String>,
@@ -112,6 +116,7 @@ impl Default for SshAuth {
             key: None,
             agent: true,
             strict_host_key_checking: None,
+            known_hosts: None,
             jump: None,
             options: Vec::new(),
         }
@@ -259,6 +264,18 @@ impl Target {
                 self.method
             );
         }
+        if let Some(known_hosts) = &self.ssh.known_hosts {
+            if known_hosts.trim().is_empty() || known_hosts.chars().any(char::is_control) {
+                bail!("target '{name}': ssh.known_hosts must be a non-empty path without control characters");
+            }
+            if let Some(shkc) = &self.ssh.strict_host_key_checking {
+                if shkc != "yes" {
+                    bail!(
+                        "target '{name}': ssh.known_hosts requires strict_host_key_checking: yes (got '{shkc}')"
+                    );
+                }
+            }
+        }
         if self.is_local() {
             self.dir = sh_path(&self.dir, cfg!(windows));
         }
@@ -303,7 +320,18 @@ impl Target {
                 args.push("IdentitiesOnly=yes".into());
             }
         }
-        if let Some(shkc) = &self.ssh.strict_host_key_checking {
+        if let Some(known_hosts) = &self.ssh.known_hosts {
+            args.push("-o".into());
+            args.push(format!("UserKnownHostsFile={}", expand_tilde(known_hosts)));
+            args.push("-o".into());
+            args.push("GlobalKnownHostsFile=/dev/null".into());
+        }
+        if let Some(shkc) = self
+            .ssh
+            .strict_host_key_checking
+            .as_deref()
+            .or_else(|| self.ssh.known_hosts.as_ref().map(|_| "yes"))
+        {
             args.push("-o".into());
             args.push(format!("StrictHostKeyChecking={shkc}"));
         }
@@ -742,6 +770,9 @@ impl Config {
             if let Some(key) = target.ssh.key.as_deref().and_then(anchored) {
                 target.ssh.key = Some(key);
             }
+            if let Some(known_hosts) = target.ssh.known_hosts.as_deref().and_then(anchored) {
+                target.ssh.known_hosts = Some(known_hosts);
+            }
         }
     }
 }
@@ -1084,6 +1115,8 @@ targets:
   edge:
     hosts: [a.example.com, b.example.com]
     dir: /srv/sink
+    ssh:
+      known_hosts: /tmp/deliver-known-hosts
 secrets:
   providers: [env]
   define: [WEBHOOK]
@@ -1307,5 +1340,52 @@ services:
                 "{what}: the schema accepted\n{text}"
             );
         }
+    }
+
+    #[test]
+    fn known_hosts_enforces_strict_pinning_and_anchors_relative_paths() {
+        for bad in ["no", "accept-new"] {
+            let text = format!(
+                r#"
+version: 1
+app: pin
+defaults: {{target: prod}}
+targets:
+  prod:
+    host: pin.example.com
+    dir: /srv/pin
+    ssh:
+      known_hosts: /tmp/run/known_hosts
+      strict_host_key_checking: {bad}
+services:
+  web: {{deployer: files, config: {{src: dist}}}}
+"#
+            );
+            let err = load_text("pin", &text).unwrap_err().to_string();
+            assert!(
+                err.contains("strict_host_key_checking: yes"),
+                "expected strict pinning error for {bad}: {err}"
+            );
+        }
+
+        let rel = r#"
+version: 1
+app: pin
+defaults: {target: prod}
+targets:
+  prod:
+    host: pin.example.com
+    dir: /srv/pin
+    ssh:
+      known_hosts: .run/known_hosts
+services:
+  web: {deployer: files, config: {src: dist}}
+"#;
+        let mut cfg = load_text("pin", rel).unwrap();
+        cfg.anchor_paths("/checkout/root", false);
+        assert_eq!(
+            cfg.targets["prod"].ssh.known_hosts.as_deref(),
+            Some("/checkout/root/.run/known_hosts")
+        );
     }
 }
