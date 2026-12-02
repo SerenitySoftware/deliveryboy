@@ -28,6 +28,11 @@ tasks:
     cmds: ['scripts/release/check-artifacts.sh {{.VERSION}} {{.WORK_DIR}}/release']
     requires:
       vars: [VERSION, WORK_DIR]
+  release:metadata:
+    desc: Check the release version, changelog and local release tools
+    cmds: ['scripts/release/check.sh {{.VERSION}}']
+    requires:
+      vars: [VERSION]
   lint:
     desc: Alias for the Rust lint check
     cmds: ["task clippy"]
