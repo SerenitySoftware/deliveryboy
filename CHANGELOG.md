@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.5.0 — 2026-12-02
+
+### New
+
+- Add release-backed Homebrew formula and repeatable package checks (#64)
+- Add shell completions with project service and target names (#62)
+- Show nginx ingress and certificate health in status readback (#58)
+- Add NDJSON output to deliver logs (#57)
+
+### Fixed
+
+- Fix repository-relative Compose shipping and rollback layouts (#55)
+
+### Changed
+
+- Discover nginx vhost logs from the installed configuration (#61)
+- Report live Compose container status and image drift in deliver status (#60)
+- Validate deployer configs, verify checks, and disabled services in deliver validate (#59)
+- Redact resolved secrets from deliver logs output (#56)
+
+### Behind the scenes
+
+- Add Windows binaries to local CLI releases (#63)
+
 ## 0.4.0 — 2026-11-18
 
 ### Changed
