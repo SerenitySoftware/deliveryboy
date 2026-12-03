@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.4.1 — 2026-12-02
+
+### Added
+
+- Homebrew installs come from a formula generated from a published release
+  (`task homebrew:update VERSION=…`), with repeatable package checks: a
+  generator test, an install-test-audit-remove run in a temporary local tap
+  on macOS, and a disposable Homebrew container on Linux.
+- Shell completions suggest the project's service and target names as well
+  as commands and flags.
+- `deliver status` shows nginx ingress and certificate health in its
+  readback.
+- `deliver logs` can print NDJSON, one JSON object per log line, for tools
+  to read; closing the output stops the log commands it started.
+
+### Changed
+
+- Log discovery for nginx finds each vhost's logs from the installed
+  configuration instead of assuming default paths, and skips nginx logs
+  that go to memory.
+- `deliver status` reports the live Compose containers' state (including
+  restarts) and flags images that have drifted from the release.
+- `deliver validate` also checks deployer configs, verify checks and
+  disabled services. An OS mismatch for a `macos_app` target is a warning.
+- `deliver logs` redacts resolved secrets from the output it streams.
+
+### Fixed
+
+- Compose projects whose files sit at a repository-relative path now ship
+  and roll back with the right layout.
+
+### Build
+
+- Local CLI releases include the Windows binaries.
+
 ## 0.4.0 — 2026-11-18
 
 ### Changed
