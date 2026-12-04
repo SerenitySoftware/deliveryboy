@@ -16,8 +16,18 @@ use crate::interrupt;
 use crate::plan::{ServicePlan, Soak};
 use crate::secrets::redact::scrub;
 use anyhow::Result;
+use serde::Serialize;
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::process::Command;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RollbackStepOutcome {
+    pub label: String,
+    pub ok: bool,
+    pub restored_services: BTreeMap<String, String>,
+    pub detail: Option<String>,
+}
 
 pub struct Outcome {
     pub ok: bool,
@@ -31,6 +41,8 @@ pub struct Outcome {
     pub interrupted: bool,
     /// A Ctrl-C during the unwind stopped it part-way.
     pub abandoned: bool,
+    /// Structured per-step rollback outcomes, in unwind order.
+    pub rollback_steps: Vec<RollbackStepOutcome>,
 }
 
 impl Outcome {
@@ -42,6 +54,7 @@ impl Outcome {
             failed_step: None,
             interrupted: false,
             abandoned: false,
+            rollback_steps: Vec::new(),
         }
     }
 
@@ -53,33 +66,176 @@ impl Outcome {
             failed_step: Some(failed_step),
             interrupted,
             abandoned: unwound.abandoned,
+            rollback_steps: unwound.steps,
         }
+    }
+}
+
+/// Structured lifecycle sink for `deliver deploy --json`. Every string is
+/// scrubbed before emission.
+pub trait EventSink {
+    fn step_started(&mut self, service: &str, step: &str, kind: &str, index: usize, total: usize);
+    fn step_finished(&mut self, service: &str, step: &str, ok: bool, detail: Option<&str>);
+    fn rollback_started(&mut self, count: usize, trigger_step: &str);
+    fn rollback_step(&mut self, step: &RollbackStepOutcome);
+}
+
+pub struct NoopSink;
+
+impl EventSink for NoopSink {
+    fn step_started(&mut self, _: &str, _: &str, _: &str, _: usize, _: usize) {}
+    fn step_finished(&mut self, _: &str, _: &str, _: bool, _: Option<&str>) {}
+    fn rollback_started(&mut self, _: usize, _: &str) {}
+    fn rollback_step(&mut self, _: &RollbackStepOutcome) {}
+}
+
+/// Writes one scrubbed JSON object per line (NDJSON).
+pub struct NdjsonSink<W: Write> {
+    writer: W,
+}
+
+impl<W: Write> NdjsonSink<W> {
+    pub fn new(writer: W) -> Self {
+        Self { writer }
+    }
+
+    pub fn emit(&mut self, value: &serde_json::Value) {
+        if serde_json::to_writer(&mut self.writer, value).is_ok() {
+            let _ = self.writer.write_all(b"\n");
+            let _ = self.writer.flush();
+        }
+    }
+}
+
+impl<W: Write> EventSink for NdjsonSink<W> {
+    fn step_started(&mut self, service: &str, step: &str, kind: &str, index: usize, total: usize) {
+        self.emit(&serde_json::json!({
+            "event": "step.started",
+            "service": scrub(service),
+            "step": scrub(step),
+            "kind": scrub(kind),
+            "index": index,
+            "total": total,
+        }));
+    }
+
+    fn step_finished(&mut self, service: &str, step: &str, ok: bool, detail: Option<&str>) {
+        self.emit(&serde_json::json!({
+            "event": "step.finished",
+            "service": scrub(service),
+            "step": scrub(step),
+            "ok": ok,
+            "detail": detail.map(scrub),
+        }));
+    }
+
+    fn rollback_started(&mut self, count: usize, trigger_step: &str) {
+        self.emit(&serde_json::json!({
+            "event": "rollback.started",
+            "count": count,
+            "trigger_step": scrub(trigger_step),
+        }));
+    }
+
+    fn rollback_step(&mut self, step: &RollbackStepOutcome) {
+        let restored: BTreeMap<String, String> = step
+            .restored_services
+            .iter()
+            .map(|(k, v)| (scrub(k), scrub(v)))
+            .collect();
+        self.emit(&serde_json::json!({
+            "event": "rollback.step",
+            "label": scrub(&step.label),
+            "ok": step.ok,
+            "restored_services": restored,
+            "detail": step.detail.as_deref().map(scrub),
+        }));
     }
 }
 
 type Undo = (String, String, Target, String);
 
-fn run_local(command: &str, cwd: Option<&String>) -> Result<bool> {
+/// SSH arguments for step execution. Non-interactive runs (`--yes` / `--json`)
+/// force `BatchMode=yes` so SSH never hangs on a password or host-key prompt.
+pub(crate) fn ssh_args_for_run(target: &Target, non_interactive: bool) -> Vec<String> {
+    let mut args = Vec::new();
+    if non_interactive {
+        args.push("-o".into());
+        args.push("BatchMode=yes".into());
+    }
+    args.extend(target.ssh_args());
+    args
+}
+
+fn forward_scrubbed_lines(bytes: &[u8], to_stderr: bool) {
+    for line in String::from_utf8_lossy(bytes).lines() {
+        let clean = scrub(line);
+        if to_stderr {
+            eprintln!("{clean}");
+        } else {
+            println!("{clean}");
+        }
+    }
+}
+
+fn run_local_with_mode(command: &str, cwd: Option<&String>, json_mode: bool) -> Result<bool> {
     let mut cmd = Command::new("sh");
     cmd.arg("-c").arg(command);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
+    if json_mode {
+        let out = cmd.output()?;
+        forward_scrubbed_lines(&out.stdout, true);
+        forward_scrubbed_lines(&out.stderr, true);
+        return Ok(out.status.success());
+    }
     Ok(cmd.status()?.success())
+}
+
+fn run_ssh_with_mode(
+    target: &Target,
+    host: &str,
+    command: &str,
+    non_interactive: bool,
+    json_mode: bool,
+) -> Result<bool> {
+    if target.is_local() {
+        return run_local_with_mode(command, None, json_mode);
+    }
+    let mut cmd = Command::new("ssh");
+    cmd.args(ssh_args_for_run(target, non_interactive))
+        .arg(format!("{}@{host}", target.ssh.user))
+        .arg(command);
+    if json_mode {
+        let out = cmd.output()?;
+        forward_scrubbed_lines(&out.stdout, true);
+        forward_scrubbed_lines(&out.stderr, true);
+        return Ok(out.status.success());
+    }
+    Ok(cmd.status()?.success())
+}
+
+fn run_ssh_captured(
+    target: &Target,
+    host: &str,
+    command: &str,
+    non_interactive: bool,
+) -> Result<std::process::Output> {
+    if target.is_local() {
+        return Ok(Command::new("sh").arg("-c").arg(command).output()?);
+    }
+    Ok(Command::new("ssh")
+        .args(ssh_args_for_run(target, non_interactive))
+        .arg(format!("{}@{host}", target.ssh.user))
+        .arg(command)
+        .output()?)
 }
 
 /// Run a remote step. With `method: local` the "remote" is this machine, so the
 /// command runs in a local shell instead of over ssh.
 pub fn run_ssh(target: &Target, host: &str, command: &str) -> Result<bool> {
-    if target.is_local() {
-        return run_local(command, None);
-    }
-    let status = Command::new("ssh")
-        .args(target.ssh_args())
-        .arg(format!("{}@{host}", target.ssh.user))
-        .arg(command)
-        .status()?;
-    Ok(status.success())
+    run_ssh_with_mode(target, host, command, false, false)
 }
 
 struct StepResult {
@@ -285,17 +441,30 @@ fn run_http(
     })
 }
 
-fn run_step(step: &PlannedStep, target: &Target, host: &str, dry_run: bool) -> Result<StepResult> {
+fn run_step(
+    step: &PlannedStep,
+    target: &Target,
+    host: &str,
+    dry_run: bool,
+    non_interactive: bool,
+    json_mode: bool,
+) -> Result<StepResult> {
     if dry_run {
-        println!("        (dry-run, not executed)");
-        if step.rollback.is_some() {
-            println!("        (undo available if a later step fails)");
+        if !json_mode {
+            println!("        (dry-run, not executed)");
+            if step.rollback.is_some() {
+                println!("        (undo available if a later step fails)");
+            }
         }
         return Ok(true.into());
     }
     match &step.kind {
-        StepKind::Command { command, cwd } => run_local(command, cwd.as_ref()).map(Into::into),
-        StepKind::Ssh { command } => run_ssh(target, host, command).map(Into::into),
+        StepKind::Command { command, cwd } => {
+            run_local_with_mode(command, cwd.as_ref(), json_mode).map(Into::into)
+        }
+        StepKind::Ssh { command } => {
+            run_ssh_with_mode(target, host, command, non_interactive, json_mode).map(Into::into)
+        }
         StepKind::Http {
             url,
             expect_status,
@@ -342,22 +511,81 @@ struct Unwound {
     /// Undos that ran and failed (or could not be run at all).
     failed: usize,
     abandoned: bool,
+    steps: Vec<RollbackStepOutcome>,
+}
+
+/// Extract structured per-service rollback markers and a human detail line from
+/// a captured undo command's stdout/stderr, forwarding scrubbed non-marker
+/// lines to the console (stderr in JSON mode so stdout stays pure NDJSON).
+fn parse_rollback_output(
+    out: &std::process::Output,
+    json_mode: bool,
+) -> (BTreeMap<String, String>, Option<String>) {
+    let marker = crate::deployers::docker_compose::ROLLBACK_SERVICE_MARKER;
+    let mut restored_services = BTreeMap::new();
+    let mut out_lines = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(rest) = line.strip_prefix(marker).and_then(|s| s.strip_prefix('\t')) {
+            if let Some((svc, tag)) = rest.split_once('\t') {
+                restored_services.insert(scrub(svc.trim()), scrub(tag.trim()));
+                continue;
+            }
+        }
+        let clean = scrub(line);
+        if json_mode {
+            eprintln!("{clean}");
+        } else {
+            println!("{clean}");
+        }
+        if !clean.trim().is_empty() {
+            out_lines.push(clean);
+        }
+    }
+    let mut err_lines = Vec::new();
+    for line in String::from_utf8_lossy(&out.stderr).lines() {
+        let clean = scrub(line);
+        eprintln!("{clean}");
+        if !clean.trim().is_empty() {
+            err_lines.push(clean);
+        }
+    }
+    let detail = if out.status.success() {
+        out_lines.last().cloned()
+    } else if !err_lines.is_empty() {
+        Some(err_lines.join("; "))
+    } else {
+        out_lines.last().cloned()
+    };
+    (restored_services, detail)
 }
 
 /// Undo, in reverse order, the mutating steps that already succeeded. A Ctrl-C
 /// while this runs stops it before the next undo: the operator asked twice.
-fn unwind(pending: Vec<Undo>) -> Unwound {
+fn unwind(
+    pending: Vec<Undo>,
+    trigger_step: &str,
+    non_interactive: bool,
+    json_mode: bool,
+    sink: &mut dyn EventSink,
+) -> Unwound {
     let mut unwound = Unwound::default();
     if pending.is_empty() {
-        println!("\nnothing to roll back (no reversible step had run yet)");
+        if !json_mode {
+            println!("\nnothing to roll back (no reversible step had run yet)");
+        }
         return unwound;
     }
     let before = interrupt::count();
-    println!("\n↩ rolling back {} step(s)…", pending.len());
+    if !json_mode {
+        println!("\n↩ rolling back {} step(s)…", pending.len());
+    }
+    sink.rollback_started(pending.len(), trigger_step);
     for (label, undo, target, host) in pending.into_iter().rev() {
         let label = scrub(&label);
-        println!("  undo: {label}");
-        let result = run_ssh(&target, &host, &undo);
+        if !json_mode {
+            println!("  undo: {label}");
+        }
+        let result = run_ssh_captured(&target, &host, &undo, non_interactive);
         if interrupt::count() > before {
             eprintln!(
                 "\n✗ rollback abandoned during: {label} — `deliver status` says where each service stands."
@@ -366,14 +594,36 @@ fn unwind(pending: Vec<Undo>) -> Unwound {
             return unwound;
         }
         match result {
-            Ok(true) => unwound.done += 1,
-            Ok(false) => {
-                unwound.failed += 1;
-                eprintln!("  ✗ rollback failed for: {label} — resolve by hand");
+            Ok(out) => {
+                let ok = out.status.success();
+                let (restored_services, detail) = parse_rollback_output(&out, json_mode);
+                if ok {
+                    unwound.done += 1;
+                } else {
+                    unwound.failed += 1;
+                    eprintln!("  ✗ rollback failed for: {label} — resolve by hand");
+                }
+                let step_outcome = RollbackStepOutcome {
+                    label,
+                    ok,
+                    restored_services,
+                    detail,
+                };
+                sink.rollback_step(&step_outcome);
+                unwound.steps.push(step_outcome);
             }
             Err(e) => {
+                let msg = scrub(&e.to_string());
                 unwound.failed += 1;
-                eprintln!("  ✗ rollback error for {label}: {}", scrub(&e.to_string()));
+                eprintln!("  ✗ rollback error for {label}: {msg}");
+                let step_outcome = RollbackStepOutcome {
+                    label,
+                    ok: false,
+                    restored_services: BTreeMap::new(),
+                    detail: Some(msg),
+                };
+                sink.rollback_step(&step_outcome);
+                unwound.steps.push(step_outcome);
             }
         }
     }
@@ -381,21 +631,46 @@ fn unwind(pending: Vec<Undo>) -> Unwound {
 }
 
 /// Stop for a Ctrl-C that landed during (or just before) `label`.
-fn interrupted_at(label: &str, undoable: Vec<Undo>) -> Outcome {
+fn interrupted_at(
+    label: &str,
+    undoable: Vec<Undo>,
+    non_interactive: bool,
+    json_mode: bool,
+    sink: &mut dyn EventSink,
+) -> Outcome {
     let label = scrub(label);
+    let trigger = format!("interrupted at {label}");
     eprintln!("\n✗ interrupted at: {label}");
     eprintln!("  stopping — later steps and services will not run.");
-    Outcome::failed(format!("interrupted at {label}"), unwind(undoable), true)
+    let unwound = unwind(undoable, &trigger, non_interactive, json_mode, sink);
+    Outcome::failed(trigger, unwound, true)
 }
 
 /// `lock` is the deploy lock this run holds, refreshed before every step and
 /// soak round so a long release is not taken over as abandoned while it runs;
 /// `None` when nothing is held (a dry run, `verify`).
+#[cfg(test)]
 pub fn execute(
     plan: &[ServicePlan],
     targets: &BTreeMap<String, Target>,
     dry_run: bool,
     lock: Option<&crate::lock::Guard>,
+) -> Result<Outcome> {
+    let mut sink = NoopSink;
+    execute_with_options(plan, targets, dry_run, lock, false, false, &mut sink)
+}
+
+/// Execute a compiled plan with optional non-interactive SSH (`BatchMode=yes`),
+/// JSON stdout mode (suppressing human stdout and child stdout), and an event
+/// sink receiving step and rollback lifecycle events.
+pub fn execute_with_options(
+    plan: &[ServicePlan],
+    targets: &BTreeMap<String, Target>,
+    dry_run: bool,
+    lock: Option<&crate::lock::Guard>,
+    non_interactive: bool,
+    json_mode: bool,
+    sink: &mut dyn EventSink,
 ) -> Result<Outcome> {
     // A dry run runs nothing, so Ctrl-C keeps its default meaning there.
     let _armed = (!dry_run).then(interrupt::arm);
@@ -408,96 +683,135 @@ pub fn execute(
         // Cleanup steps run after the real work, and never gate it.
         let (work, cleanup): (Vec<&PlannedStep>, Vec<&PlannedStep>) =
             sp.steps.iter().partition(|s| !s.cleanup);
-        println!(
-            "  • {} → {} [{}] ({} steps)",
-            sp.service,
-            sp.target,
-            sp.host,
-            work.len()
-        );
+        if !json_mode {
+            println!(
+                "  • {} → {} [{}] ({} steps)",
+                sp.service,
+                sp.target,
+                sp.host,
+                work.len()
+            );
+        }
         for (i, step) in work.iter().enumerate() {
             if interrupted() {
-                return Ok(interrupted_at(&step_label(step), undoable));
+                return Ok(interrupted_at(
+                    &step_label(step),
+                    undoable,
+                    non_interactive,
+                    json_mode,
+                    sink,
+                ));
             }
-            println!(
-                "    {:>2}/{}. {} [{}]",
-                i + 1,
-                work.len(),
-                step_label(step),
-                step.type_name()
-            );
+            let label = step_label(step);
+            if !json_mode {
+                println!(
+                    "    {:>2}/{}. {} [{}]",
+                    i + 1,
+                    work.len(),
+                    label,
+                    step.type_name()
+                );
+            }
+            sink.step_started(&sp.service, &label, step.type_name(), i + 1, work.len());
             if let Some(lock) = lock {
                 lock.refresh();
             }
-            let result = run_step(step, target, &sp.host, dry_run)?;
+            let result = run_step(step, target, &sp.host, dry_run, non_interactive, json_mode)?;
+            let finished_detail = if result.ok {
+                None
+            } else {
+                Some(result.failure.clone().unwrap_or_else(|| step_detail(step)))
+            };
+            sink.step_finished(&sp.service, &label, result.ok, finished_detail.as_deref());
             if result.ok {
                 if let Some(undo) = &step.rollback {
-                    undoable.push((
-                        step_label(step),
-                        undo.clone(),
-                        target.clone(),
-                        sp.host.clone(),
-                    ));
+                    undoable.push((label.clone(), undo.clone(), target.clone(), sp.host.clone()));
                 }
             }
             // Whether the step finished or died with the keypress, the
             // operator asked to stop: everything that did change is undone.
             if interrupted() {
-                return Ok(interrupted_at(&step_label(step), undoable));
+                return Ok(interrupted_at(
+                    &label,
+                    undoable,
+                    non_interactive,
+                    json_mode,
+                    sink,
+                ));
             }
             if !result.ok {
                 // Leave intermediates on disk — they're the evidence.
-                if !cleanup.is_empty() {
+                if !cleanup.is_empty() && !json_mode {
                     println!(
                         "     (keeping build artifacts for debugging — `deliver clean` removes them)"
                     );
                 }
-                eprintln!(
-                    "\n✗ failed: {} ({})",
-                    step_failure(step, &result),
-                    step_detail(step)
-                );
+                let failed = step_failure(step, &result);
+                eprintln!("\n✗ failed: {} ({})", failed, step_detail(step));
                 eprintln!("  stopping — later steps and services will not run.");
                 let unwound = if dry_run {
                     Unwound::default()
                 } else {
-                    unwind(undoable)
+                    unwind(undoable, &failed, non_interactive, json_mode, sink)
                 };
                 // Travels on into the notification payload, so it leaves here
                 // already scrubbed.
-                return Ok(Outcome::failed(step_failure(step, &result), unwound, false));
+                return Ok(Outcome::failed(failed, unwound, false));
             }
         }
 
         for step in &cleanup {
             if interrupted() {
-                return Ok(interrupted_at(&step_label(step), undoable));
+                return Ok(interrupted_at(
+                    &step_label(step),
+                    undoable,
+                    non_interactive,
+                    json_mode,
+                    sink,
+                ));
             }
-            println!("    cleanup: {}", step_label(step));
+            let label = step_label(step);
+            if !json_mode {
+                println!("    cleanup: {label}");
+            }
             // Never fail a good deploy over cleanup; just say so.
-            match run_step(step, target, &sp.host, dry_run) {
+            match run_step(step, target, &sp.host, dry_run, non_interactive, json_mode) {
                 Ok(result) if result.ok => {}
-                _ => eprintln!("    (cleanup did not complete: {})", step_label(step)),
+                _ => eprintln!("    (cleanup did not complete: {label})"),
             }
         }
-        println!();
+        if !json_mode {
+            println!();
+        }
     }
 
     // Every service is live; the undo stack is still whole, so a check that
     // stops passing inside the window unwinds exactly as one that never passed.
-    if let Some(failed) = soak(plan, targets, dry_run, lock)? {
+    if let Some(failed) = soak(plan, targets, dry_run, lock, non_interactive, json_mode)? {
         if interrupted() {
-            return Ok(interrupted_at(&failed, undoable));
+            return Ok(interrupted_at(
+                &failed,
+                undoable,
+                non_interactive,
+                json_mode,
+                sink,
+            ));
         }
         let unwound = if dry_run {
             Unwound::default()
         } else {
-            unwind(undoable)
+            unwind(undoable, &failed, non_interactive, json_mode, sink)
         };
         return Ok(Outcome::failed(failed, unwound, false));
     }
     if interrupted() {
-        return Ok(interrupted_at("the end of the release", undoable));
+        return Ok(interrupted_at(
+            "the end of the release",
+            undoable,
+            non_interactive,
+            json_mode,
+            sink,
+        ));
     }
     Ok(Outcome::success())
 }
@@ -525,6 +839,8 @@ fn soak(
     targets: &BTreeMap<String, Target>,
     dry_run: bool,
     lock: Option<&crate::lock::Guard>,
+    non_interactive: bool,
+    json_mode: bool,
 ) -> Result<Option<String>> {
     let soaking: Vec<(&ServicePlan, &Soak)> = plan
         .iter()
@@ -533,22 +849,26 @@ fn soak(
     let Some(window) = soaking.iter().map(|(_, soak)| soak.duration.0).max() else {
         return Ok(None);
     };
-    println!(
-        "  • soak: re-running verify checks for {} before the release counts as done",
-        Span(window)
-    );
+    if !json_mode {
+        println!(
+            "  • soak: re-running verify checks for {} before the release counts as done",
+            Span(window)
+        );
+    }
     if dry_run {
-        for (sp, soak) in &soaking {
-            println!(
-                "    {} [{}]: {} check(s) every {} for {}",
-                sp.service,
-                sp.host,
-                soak.checks.len(),
-                soak.every,
-                soak.duration
-            );
+        if !json_mode {
+            for (sp, soak) in &soaking {
+                println!(
+                    "    {} [{}]: {} check(s) every {} for {}",
+                    sp.service,
+                    sp.host,
+                    soak.checks.len(),
+                    soak.every,
+                    soak.duration
+                );
+            }
+            println!("        (dry-run, not executed)\n");
         }
-        println!("        (dry-run, not executed)\n");
         return Ok(None);
     }
 
@@ -568,7 +888,7 @@ fn soak(
             lock.refresh();
         }
         for check in &soak.checks {
-            let passed = run_step(check, target, &sp.host, false)?;
+            let passed = run_step(check, target, &sp.host, false, non_interactive, json_mode)?;
             if interrupt::count() > 0 {
                 return Ok(Some(scrub(&format!("soak: {}", step_label(check)))));
             }
@@ -600,15 +920,19 @@ fn soak(
                 ))));
             }
         }
-        println!(
-            "    {:>6} {} [{}] round {round}/{rounds}: ✓ {} check(s)",
-            Span(at).to_string(),
-            sp.service,
-            sp.host,
-            soak.checks.len()
-        );
+        if !json_mode {
+            println!(
+                "    {:>6} {} [{}] round {round}/{rounds}: ✓ {} check(s)",
+                Span(at).to_string(),
+                sp.service,
+                sp.host,
+                soak.checks.len()
+            );
+        }
     }
-    println!("  ✓ soak: every check held for {}\n", Span(window));
+    if !json_mode {
+        println!("  ✓ soak: every check held for {}\n", Span(window));
+    }
     Ok(None)
 }
 
@@ -621,7 +945,7 @@ pub fn check(plan: &[ServicePlan], targets: &BTreeMap<String, Target>) -> Result
         println!("  • {} → {} [{}]", sp.service, sp.target, sp.host);
         for step in &sp.steps {
             println!("    {} [{}]", step_label(step), step.type_name());
-            let result = run_step(step, target, &sp.host, false)?;
+            let result = run_step(step, target, &sp.host, false, false, false)?;
             if !result.ok {
                 eprintln!(
                     "\n✗ failed: {} ({})",
@@ -1163,5 +1487,51 @@ mod http_verification_tests {
             text.contains("http 000") && text.contains("curl 7"),
             "closed-port fixture did not refuse the connection"
         );
+    }
+
+    #[test]
+    fn ssh_known_hosts_and_non_interactive_arguments_enforce_strict_pinning() {
+        let target: Target = serde_yaml::from_str(
+            r#"
+host: app.example.com
+dir: /srv/app
+ssh:
+  user: deploy
+  port: 2222
+  key: /tmp/run/id_key
+  agent: false
+  known_hosts: /tmp/run/known_hosts
+"#,
+        )
+        .unwrap();
+        let args = ssh_args_for_run(&target, true);
+        assert_eq!(
+            args,
+            vec![
+                "-o",
+                "BatchMode=yes",
+                "-p",
+                "2222",
+                "-i",
+                "/tmp/run/id_key",
+                "-o",
+                "IdentitiesOnly=yes",
+                "-o",
+                "UserKnownHostsFile=/tmp/run/known_hosts",
+                "-o",
+                "GlobalKnownHostsFile=/dev/null",
+                "-o",
+                "StrictHostKeyChecking=yes",
+            ]
+        );
+        let interactive = ssh_args_for_run(&target, false);
+        assert!(!interactive.iter().any(|a| a == "BatchMode=yes"));
+        assert!(interactive
+            .iter()
+            .any(|a| a == "UserKnownHostsFile=/tmp/run/known_hosts"));
+        assert!(interactive
+            .iter()
+            .any(|a| a == "GlobalKnownHostsFile=/dev/null"));
+        assert!(interactive.iter().any(|a| a == "StrictHostKeyChecking=yes"));
     }
 }

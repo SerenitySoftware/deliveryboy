@@ -200,10 +200,25 @@ fn builds_image(cfg: &Value, ctx: &PlanContext, files: &[String], tag: &str) -> 
     false
 }
 
-/// The Compose files, in `-f` order (`docker-compose.yml` when unset).
 /// Where on the target the config a deploy is about to overwrite is kept, one
 /// directory per deploy id, relative to the project root.
 const SNAPSHOTS: &str = ".deliver/config";
+
+/// Where `mode: remote_checkout` stores per-service image rollback manifests
+/// and first-release markers, relative to the target directory.
+const REMOTE_ROLLBACK_DIR: &str = ".deliver/rollback";
+
+/// Machine-readable prefix emitted on stdout by rollback steps for each
+/// restored Compose service (`DELIVER_ROLLBACK_SERVICE\t<service>\t<tag>`).
+pub const ROLLBACK_SERVICE_MARKER: &str = "DELIVER_ROLLBACK_SERVICE";
+
+fn is_remote_checkout(cfg: &Value) -> bool {
+    cfg.get("mode").and_then(Value::as_str) == Some("remote_checkout")
+}
+
+fn valid_git_ref(sha: &str) -> bool {
+    matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
 
 /// Use a portable, unambiguous relative destination on both local and SSH targets.
 fn relative_path(path: &str) -> Result<String> {
@@ -230,6 +245,43 @@ fn relative_path(path: &str) -> Result<String> {
 /// cannot cover Compose inputs, each other, or the rendered root env file.
 fn validated_config(cfg: &Value) -> Result<Value> {
     let mut cfg = cfg.clone();
+    if let Some(mode) = cfg.get("mode") {
+        let Some(mode_str) = mode.as_str() else {
+            bail!("docker-compose: mode must be 'ship' or 'remote_checkout'");
+        };
+        if !matches!(mode_str, "ship" | "remote_checkout") {
+            bail!("docker-compose: unknown mode '{mode_str}' (ship|remote_checkout)");
+        }
+    }
+    let remote_checkout = is_remote_checkout(&cfg);
+    if let Some(git_ref) = cfg.get("git_ref") {
+        if !remote_checkout {
+            bail!("docker-compose: git_ref is only supported with mode: remote_checkout");
+        }
+        let Some(sha) = git_ref.as_str() else {
+            bail!("docker-compose: git_ref must be a 40- or 64-character hex commit SHA");
+        };
+        if !valid_git_ref(sha) {
+            bail!(
+                "docker-compose: git_ref must be a 40- or 64-character hex commit SHA (got '{sha}')"
+            );
+        }
+    }
+    if remote_checkout {
+        for forbidden in ["image", "images", "include", "env_file"] {
+            if cfg.get(forbidden).is_some() {
+                bail!("docker-compose: `{forbidden}` is not supported with mode: remote_checkout");
+            }
+        }
+        if cfg.get("files").is_some() {
+            let files: Vec<String> = string_list(cfg.get("files"))
+                .iter()
+                .map(|p| relative_path(p))
+                .collect::<Result<_>>()?;
+            cfg["files"] = serde_yaml::to_value(files)?;
+        }
+        return Ok(cfg);
+    }
     let files: Vec<String> = compose_files(&cfg)
         .iter()
         .map(|p| relative_path(p))
@@ -400,6 +452,9 @@ fn compose_files(cfg: &Value) -> Vec<String> {
 /// Every repo file this deployer ships as-is — the Compose files and each
 /// `include:` — so preflight can check them before anything is built.
 pub fn input_files(cfg: &Value) -> Vec<String> {
+    if is_remote_checkout(cfg) {
+        return Vec::new();
+    }
     let mut files = compose_files(cfg);
     files.extend(string_list(cfg.get("include")));
     files
@@ -427,9 +482,332 @@ fn compose_project(
     }
 }
 
+fn append_health_steps(
+    cfg: &Value,
+    root: &str,
+    sudo: &str,
+    compose: &str,
+    steps: &mut Vec<PlannedStep>,
+) {
+    let Some(health) = cfg.get("health") else {
+        return;
+    };
+    if let Some(url) = health.get("url").and_then(|v| v.as_str()) {
+        let retries = health.get("retries").and_then(|v| v.as_u64()).unwrap_or(10) as u32;
+        let interval = health.get("interval").and_then(|v| v.as_u64()).unwrap_or(5);
+        let expect = health
+            .get("expect_status")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(200) as u16;
+        steps.push(
+            PlannedStep::http(
+                format!("verify {url}"),
+                url.to_string(),
+                expect,
+                retries,
+                interval,
+            )
+            .with_follow_redirects(cfg_bool(health, "follow_redirects", false)),
+        );
+    }
+    // A loopback probe on the target: tests the published port directly,
+    // without depending on DNS, nginx, or TLS being right yet.
+    if let Some(url) = health.get("remote_url").and_then(|v| v.as_str()) {
+        let retries = health.get("retries").and_then(|v| v.as_u64()).unwrap_or(12);
+        let interval = health.get("interval").and_then(|v| v.as_u64()).unwrap_or(5);
+        let host_header = health
+            .get("host")
+            .and_then(|v| v.as_str())
+            .map(|host| format!(" -H 'Host: {host}'"))
+            .unwrap_or_default();
+        // A 2xx is usually proof enough, but an endpoint that reports
+        // degraded dependencies in a 200 body needs the body checked too.
+        let body_check = match health.get("contains").and_then(|v| v.as_str()) {
+            Some(needle) => {
+                format!(" && curl -s{host_header} {url} 2>/dev/null | grep -q '{needle}'")
+            }
+            None => String::new(),
+        };
+        steps.push(
+            PlannedStep::ssh(
+                format!("health check {url} (on the target)"),
+                format!(
+                    "for i in $(seq 1 {retries}); do \
+                       STATUS=$(curl -s{host_header} {url} -o /dev/null -w '%{{http_code}}' 2>/dev/null) || STATUS=000; \
+                       case \"$STATUS\" in 2*) if true{body_check}; then \
+                         echo \"healthy (HTTP $STATUS)\"; exit 0; fi;; esac; \
+                       echo \"attempt $i/{retries}: HTTP $STATUS\"; sleep {interval}; \
+                     done; \
+                     echo 'health check failed' >&2; exit 1"
+                ),
+            )
+            // A failed curl reads as HTTP 000, so a missing one would
+            // fail every attempt and look like an unhealthy release.
+            .needs_remote(&["curl"]),
+        );
+    }
+    if let Some(command) = health.get("command").and_then(|v| v.as_str()) {
+        let service = health
+            .get("service")
+            .and_then(|v| v.as_str())
+            .unwrap_or("app");
+        let retries = health.get("retries").and_then(|v| v.as_u64()).unwrap_or(10);
+        let interval = health.get("interval").and_then(|v| v.as_u64()).unwrap_or(5);
+        steps.push(PlannedStep::ssh(
+            format!("health check ({service})"),
+            format!(
+                "set -e; cd {root}; \
+                 for i in $(seq 1 {retries}); do \
+                   if {sudo}{compose} exec -T {service} {command} >/dev/null 2>&1; then \
+                     echo 'healthy'; exit 0; fi; \
+                   echo \"waiting for {service} ($i/{retries})\"; sleep {interval}; \
+                 done; \
+                 echo 'health check failed' >&2; exit 1"
+            ),
+        ));
+    }
+}
+
+fn record_deploy_step(
+    root: &str,
+    sudo: &str,
+    compose: &str,
+    ctx: &PlanContext,
+    backups_dir: Option<String>,
+    owned_images: Vec<String>,
+) -> PlannedStep {
+    let release = ctx.version.release_display();
+    let sha = &ctx.version.git.sha;
+    let stamp = &ctx.version.id;
+    let root_q = path_arg(root);
+    let history_q = path_arg(&format!("{root}/.deliver/history.tsv"));
+    PlannedStep::ssh(
+        format!("record deploy {stamp} (release {release})"),
+        format!(
+            "set -e; {sudo}mkdir -p {root_q}/.deliver; \
+             N=1; if {sudo}test -f {history_q}; then \
+               N=$(( $({sudo}wc -l {history_q} | awk '{{print $1}}') + 1 )); fi; \
+             printf '%s\\t%s\\t%s\\t%s\\t%s\\n' \"$N\" \"{stamp}\" \"{release}\" \"{sha}\" \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" \
+               | {sudo}tee -a {history_q} >/dev/null; \
+             echo \"deploy #$N · {stamp} · release {release}\""
+        ),
+    )
+    // Compose replaces containers in place, so there is no live symlink and
+    // no retained release directory — the history is the whole record.
+    .with_release_state(ReleaseState {
+        history_path: format!("{root}/.deliver/history.tsv"),
+        live_path: None,
+        releases_dir: None,
+        previous_marker: None,
+        backups_dir,
+    })
+    // The same invocation that brought the project up, so `deliver logs`
+    // cannot tail a different project than the one that was deployed.
+    .with_log_source(LogSource::Compose {
+        compose: compose.to_string(),
+        dir: root.to_string(),
+        images: owned_images,
+    })
+}
+
+/// Compile a `mode: remote_checkout` Compose deploy: operates directly on the
+/// target checkout (`target.dir`) with no local Docker build or file shipping.
+/// Captures each service's prior image before `up -d --build`, restores all
+/// services atomically on rollback (`up -d --no-build`), unwinds a first
+/// release with `down --remove-orphans`, and reuses `.deliver/history.tsv`.
+fn compile_remote_checkout(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
+    let project = cfg_str(cfg, "project").unwrap_or_else(|| ctx.app.clone());
+    let project_lower = project.to_ascii_lowercase();
+    let root = ctx.target.dir.trim_end_matches('/').to_string();
+    let root_q = shell_quote(&root);
+    let project_q = shell_quote(&project);
+    let sudo = ctx.sudo_prefix();
+    let files = string_list(cfg.get("files"));
+    let compose_files: String = files
+        .iter()
+        .map(|f| format!("-f {} ", path_arg(f)))
+        .collect();
+    let compose = format!("docker compose {compose_files}-p {project_q}");
+    let deploy_id = &ctx.version.id;
+    let deploy_id_q = shell_quote(deploy_id);
+    let git_ref = cfg_str(cfg, "git_ref");
+
+    let mut steps = Vec::new();
+
+    // --- snapshot current services & tag rollback images ---------------------
+    steps.push(
+        PlannedStep::ssh(
+            format!("snapshot remote services → {REMOTE_ROLLBACK_DIR}/{deploy_id}"),
+            format!(
+                "set -e; cd {root_q}; {sudo}mkdir -p {REMOTE_ROLLBACK_DIR}; \
+                 M={REMOTE_ROLLBACK_DIR}/{deploy_id_q}.tsv; \
+                 F={REMOTE_ROLLBACK_DIR}/{deploy_id_q}.first; \
+                 {sudo}rm -f \"$M\" \"$F\"; \
+                 SVCS=$({sudo}{compose} config --services); \
+                 IMGS=$({sudo}{compose} config --images 2>/dev/null || true); \
+                 IDX=0; COUNT=0; \
+                 for svc in $SVCS; do \
+                   IDX=$((IDX + 1)); \
+                   CFG_IMG=$(printf '%s\\n' \"$IMGS\" | sed -n \"${{IDX}}p\"); \
+                   CID=$({sudo}{compose} ps -q \"$svc\" 2>/dev/null | head -n 1 || true); \
+                   IMG_ID=''; ORIG_IMG=''; \
+                   if [ -n \"$CID\" ]; then \
+                     IMG_ID=$({sudo}docker inspect --format '{{{{.Image}}}}' \"$CID\" 2>/dev/null || true); \
+                     ORIG_IMG=$({sudo}docker inspect --format '{{{{.Config.Image}}}}' \"$CID\" 2>/dev/null || true); \
+                   fi; \
+                   if [ -z \"$ORIG_IMG\" ]; then ORIG_IMG=\"$CFG_IMG\"; fi; \
+                   if [ -z \"$IMG_ID\" ] && [ -n \"$ORIG_IMG\" ]; then \
+                     if {sudo}docker image inspect \"$ORIG_IMG\" >/dev/null 2>&1; then \
+                       IMG_ID=$({sudo}docker image inspect --format '{{{{.Id}}}}' \"$ORIG_IMG\" 2>/dev/null || printf '%s' \"$ORIG_IMG\"); \
+                     fi; \
+                   fi; \
+                   if [ -n \"$IMG_ID\" ] && [ -n \"$ORIG_IMG\" ]; then \
+                     RB_TAG={project_prefix}\"${{svc}}:deliver-rollback\"; \
+                     {sudo}docker tag \"$IMG_ID\" \"$RB_TAG\"; \
+                     printf '%s\\t%s\\t%s\\t%s\\n' \"$svc\" \"$ORIG_IMG\" \"$IMG_ID\" \"$RB_TAG\" | {sudo}tee -a \"$M\" >/dev/null; \
+                     COUNT=$((COUNT + 1)); \
+                   fi; \
+                 done; \
+                 if [ \"$COUNT\" -eq 0 ]; then \
+                   {sudo}touch \"$F\"; \
+                   echo 'first release: nothing was running before this deploy'; \
+                 else \
+                   echo \"snapshotted $COUNT service image(s) to $M\"; \
+                 fi",
+                project_prefix = shell_quote(&format!("{project_lower}-")),
+            ),
+        )
+        .needs_remote(&["docker", "docker compose"]),
+    );
+
+    // --- build & start services in remote checkout ---------------------------
+    let custom_up = cfg_str(cfg, "remote_command");
+    let up = match &custom_up {
+        Some(custom) => custom.clone(),
+        None => format!("{sudo}{compose} up -d --build --remove-orphans"),
+    };
+    let start_cmd = match &git_ref {
+        Some(sha) => format!(
+            "set -e; cd {root_q}; \
+             ORIG_BRANCH=$(git symbolic-ref --short -q HEAD || true); \
+             restore_git() {{ if [ -n \"$ORIG_BRANCH\" ]; then git checkout -q \"$ORIG_BRANCH\" || true; fi; }}; \
+             trap restore_git EXIT; \
+             git checkout -q --detach {sha}; \
+             {up}"
+        ),
+        None => format!("set -e; cd {root_q}; {up}"),
+    };
+    let mut start = PlannedStep::ssh("start services".to_string(), start_cmd);
+    if custom_up.is_none() {
+        start = if git_ref.is_some() {
+            start.needs_remote(&["git", "docker", "docker compose"])
+        } else {
+            start.needs_remote(&["docker", "docker compose"])
+        };
+    } else if git_ref.is_some() {
+        start = start.needs_remote(&["git"]);
+    }
+
+    let history = format!("{root}/.deliver/history.tsv");
+    let unwind_record = crate::rollback::unwind_record_command(
+        &history,
+        deploy_id,
+        &format!(
+            "{sudo}awk -F'\\t' -v id={} '$2==id{{print p; exit}} {{p=$2}}' \"$H\"",
+            shell_quote(deploy_id)
+        ),
+        sudo,
+    );
+    let first_record = crate::rollback::unwind_record_command(
+        &history,
+        deploy_id,
+        &format!("echo {}", crate::rollback::NOTHING_LIVE),
+        sudo,
+    );
+    steps.push(start.with_rollback(format!(
+        "set -e; cd {root_q}; \
+         F={REMOTE_ROLLBACK_DIR}/{deploy_id_q}.first; \
+         M={REMOTE_ROLLBACK_DIR}/{deploy_id_q}.tsv; \
+         if [ -e \"$F\" ]; then \
+           {sudo}{compose} down --remove-orphans; \
+           {first_record}; \
+           echo \"first release: brought \"'{project}'\" down — nothing is served until a release passes its checks\"; \
+         else \
+           if [ ! -s \"$M\" ]; then \
+             M=$(ls -1 {REMOTE_ROLLBACK_DIR}/*.tsv 2>/dev/null | LC_ALL=C sort | tail -n 1 || true); \
+           fi; \
+           if [ -z \"$M\" ] || [ ! -s \"$M\" ]; then \
+             echo 'no rollback image manifest recorded' >&2; exit 1; \
+           fi; \
+           TAB=$(printf '\\t'); \
+           MISSING=''; \
+           while IFS=\"$TAB\" read -r svc orig img_id rb_tag; do \
+             [ -z \"$svc\" ] && continue; \
+             {sudo}docker image inspect \"$rb_tag\" >/dev/null 2>&1 || MISSING=\"$MISSING $svc\"; \
+           done < \"$M\"; \
+           if [ -n \"$MISSING\" ]; then \
+             echo \"no rollback image recorded for:$MISSING\" >&2; exit 1; \
+           fi; \
+           RESTORED=''; \
+           while IFS=\"$TAB\" read -r svc orig img_id rb_tag; do \
+             [ -z \"$svc\" ] && continue; \
+             {sudo}docker tag \"$rb_tag\" \"$orig\"; \
+             printf '{ROLLBACK_SERVICE_MARKER}\\t%s\\t%s\\n' \"$svc\" \"$rb_tag\"; \
+             if [ -z \"$RESTORED\" ]; then RESTORED=\"$svc\"; else RESTORED=\"$RESTORED, $svc\"; fi; \
+           done < \"$M\"; \
+           {sudo}{compose} up -d --no-build --remove-orphans; \
+           {unwind_record}; \
+           echo \"rolled back to previous images ($RESTORED)\"; \
+         fi",
+    )));
+
+    // --- health --------------------------------------------------------------
+    append_health_steps(cfg, &root_q, sudo, &compose, &mut steps);
+
+    // --- record deploy -------------------------------------------------------
+    steps.push(record_deploy_step(
+        &root,
+        sudo,
+        &compose,
+        ctx,
+        None,
+        Vec::new(),
+    ));
+
+    // --- tidy ----------------------------------------------------------------
+    if cfg_bool(cfg, "prune", true) {
+        steps.push(
+            PlannedStep::ssh(
+                "prune dangling images".to_string(),
+                format!("{sudo}docker image prune -f >/dev/null && echo pruned"),
+            )
+            .into_cleanup(),
+        );
+    }
+    let keep_manifests = 10u64;
+    steps.push(
+        PlannedStep::ssh(
+            format!("prune old rollback manifests (keep {keep_manifests})"),
+            format!(
+                "cd {root_q}/{REMOTE_ROLLBACK_DIR} 2>/dev/null || exit 0; \
+                 ls -1 -- *.tsv *.first 2>/dev/null | LC_ALL=C sort -r | tail -n +{next} \
+                   | xargs -r {sudo}rm -f; \
+                 echo \"kept newest {keep_manifests}\"",
+                next = keep_manifests + 1,
+            ),
+        )
+        .into_cleanup(),
+    );
+
+    Ok(steps)
+}
+
 pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
     let validated = validated_config(cfg)?;
     let cfg = &validated;
+    if is_remote_checkout(cfg) {
+        return compile_remote_checkout(cfg, ctx);
+    }
     let files = compose_files(cfg);
     let project = cfg_str(cfg, "project").unwrap_or_else(|| ctx.app.clone());
     let root = ctx.target.dir.trim_end_matches('/').to_string();
@@ -1041,89 +1419,11 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
     )));
 
     // --- health --------------------------------------------------------------
-    if let Some(health) = cfg.get("health") {
-        if let Some(url) = health.get("url").and_then(|v| v.as_str()) {
-            let retries = health.get("retries").and_then(|v| v.as_u64()).unwrap_or(10) as u32;
-            let interval = health.get("interval").and_then(|v| v.as_u64()).unwrap_or(5);
-            let expect = health
-                .get("expect_status")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(200) as u16;
-            steps.push(
-                PlannedStep::http(
-                    format!("verify {url}"),
-                    url.to_string(),
-                    expect,
-                    retries,
-                    interval,
-                )
-                .with_follow_redirects(cfg_bool(health, "follow_redirects", false)),
-            );
-        }
-        // A loopback probe on the target: tests the published port directly,
-        // without depending on DNS, nginx, or TLS being right yet.
-        if let Some(url) = health.get("remote_url").and_then(|v| v.as_str()) {
-            let retries = health.get("retries").and_then(|v| v.as_u64()).unwrap_or(12);
-            let interval = health.get("interval").and_then(|v| v.as_u64()).unwrap_or(5);
-            let host_header = health
-                .get("host")
-                .and_then(|v| v.as_str())
-                .map(|host| format!(" -H 'Host: {host}'"))
-                .unwrap_or_default();
-            // A 2xx is usually proof enough, but an endpoint that reports
-            // degraded dependencies in a 200 body needs the body checked too.
-            let body_check = match health.get("contains").and_then(|v| v.as_str()) {
-                Some(needle) => {
-                    format!(" && curl -s{host_header} {url} 2>/dev/null | grep -q '{needle}'")
-                }
-                None => String::new(),
-            };
-            steps.push(
-                PlannedStep::ssh(
-                    format!("health check {url} (on the target)"),
-                    format!(
-                        "for i in $(seq 1 {retries}); do \
-                           STATUS=$(curl -s{host_header} {url} -o /dev/null -w '%{{http_code}}' 2>/dev/null) || STATUS=000; \
-                           case \"$STATUS\" in 2*) if true{body_check}; then \
-                             echo \"healthy (HTTP $STATUS)\"; exit 0; fi;; esac; \
-                           echo \"attempt $i/{retries}: HTTP $STATUS\"; sleep {interval}; \
-                         done; \
-                         echo 'health check failed' >&2; exit 1"
-                    ),
-                )
-                // A failed curl reads as HTTP 000, so a missing one would
-                // fail every attempt and look like an unhealthy release.
-                .needs_remote(&["curl"]),
-            );
-        }
-        if let Some(command) = health.get("command").and_then(|v| v.as_str()) {
-            let service = health
-                .get("service")
-                .and_then(|v| v.as_str())
-                .unwrap_or("app");
-            let retries = health.get("retries").and_then(|v| v.as_u64()).unwrap_or(10);
-            let interval = health.get("interval").and_then(|v| v.as_u64()).unwrap_or(5);
-            steps.push(PlannedStep::ssh(
-                format!("health check ({service})"),
-                format!(
-                    "set -e; cd {root}; \
-                     for i in $(seq 1 {retries}); do \
-                       if {sudo}{compose} exec -T {service} {command} >/dev/null 2>&1; then \
-                         echo 'healthy'; exit 0; fi; \
-                       echo \"waiting for {service} ($i/{retries})\"; sleep {interval}; \
-                     done; \
-                     echo 'health check failed' >&2; exit 1"
-                ),
-            ));
-        }
-    }
+    append_health_steps(cfg, &root, sudo, &compose, &mut steps);
 
     // Keep the same durable target-side record as atomic file releases. This
     // makes the live Compose release and its source commit clear without
     // depending on local output or a CI provider.
-    let release = ctx.version.release_display();
-    let sha = &ctx.version.git.sha;
-    let stamp = &ctx.version.id;
     let owned_images: Vec<String> = if builds || !image_specs.is_empty() {
         let mut repos: Vec<String> = Vec::new();
         let mut push_repo = |full: &str| {
@@ -1171,37 +1471,14 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
     } else {
         Vec::new()
     };
-    steps.push(
-        PlannedStep::ssh(
-            format!("record deploy {stamp} (release {release})"),
-            format!(
-                "set -e; {sudo}mkdir -p {root}/.deliver; \
-                 N=1; if {sudo}test -f {root}/.deliver/history.tsv; then \
-                   N=$(( $({sudo}wc -l {root}/.deliver/history.tsv | awk '{{print $1}}') + 1 )); fi; \
-                 printf '%s\\t%s\\t%s\\t%s\\t%s\\n' \"$N\" \"{stamp}\" \"{release}\" \"{sha}\" \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" \
-                   | {sudo}tee -a {root}/.deliver/history.tsv >/dev/null; \
-                 echo \"deploy #$N · {stamp} · release {release}\""
-            ),
-        )
-        // Compose replaces containers in place, so there is no live symlink and
-        // no retained release directory — the history is the whole record.
-        // No release layout: Compose replaces containers in place, so there is
-        // no symlink to repoint and nothing for `rollback --to` to address.
-        .with_release_state(ReleaseState {
-            history_path: format!("{root}/.deliver/history.tsv"),
-            live_path: None,
-            releases_dir: None,
-            previous_marker: None,
-            backups_dir: backups.as_ref().map(|(dir, _, _)| dir.clone()),
-        })
-        // The same invocation that brought the project up, so `deliver logs`
-        // cannot tail a different project than the one that was deployed.
-        .with_log_source(LogSource::Compose {
-            compose: compose.clone(),
-            dir: root.clone(),
-            images: owned_images,
-        }),
-    );
+    steps.push(record_deploy_step(
+        &root,
+        sudo,
+        &compose,
+        ctx,
+        backups.as_ref().map(|(dir, _, _)| dir.clone()),
+        owned_images,
+    ));
 
     // --- tidy ----------------------------------------------------------------
     if cfg_bool(cfg, "prune", true) {
@@ -1491,5 +1768,86 @@ mod path_tests {
             std::fs::read_to_string(fixture.ctx.repo_root.join("compose.yml")).unwrap(),
             "old"
         );
+    }
+
+    #[test]
+    fn remote_checkout_compiles_without_local_build_or_scp_and_validates_git_ref() {
+        let fixture = http_test_support::Context::new();
+        let sha = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+        let cfg: Value = serde_yaml::from_str(&format!(
+            r#"
+mode: remote_checkout
+project: myapp
+git_ref: "{sha}"
+health:
+  url: https://app.example.com/health
+  expect_status: 200
+  retries: 3
+  interval: 1
+"#
+        ))
+        .unwrap();
+        assert!(input_files(&cfg).is_empty());
+
+        let steps = compile(&cfg, &fixture.ctx).unwrap();
+        assert!(
+            steps
+                .iter()
+                .all(|s| !matches!(s.kind, StepKind::Command { .. })),
+            "remote_checkout must not run local docker build or scp commands"
+        );
+        assert!(
+            steps.iter().all(|s| s.compose_project.is_none()),
+            "remote_checkout must not run local compose_config preflight"
+        );
+
+        let snap = steps
+            .iter()
+            .find(|s| s.label.starts_with("snapshot remote services"))
+            .expect("snapshot remote services step");
+        match &snap.kind {
+            StepKind::Ssh { command } => {
+                assert!(command.contains("config --services"), "{command}");
+                assert!(command.contains("deliver-rollback"), "{command}");
+            }
+            _ => panic!("snapshot must be SSH"),
+        }
+
+        let start = steps
+            .iter()
+            .find(|s| s.label == "start services")
+            .expect("start services step");
+        match &start.kind {
+            StepKind::Ssh { command } => {
+                assert!(command.contains(&format!("git checkout -q --detach {sha}")));
+                assert!(command.contains("up -d --build --remove-orphans"));
+            }
+            _ => panic!("start must be SSH"),
+        }
+        let undo = start.rollback.as_deref().expect("start rollback");
+        assert!(undo.contains("up -d --no-build --remove-orphans"), "{undo}");
+        assert!(undo.contains("down --remove-orphans"), "{undo}");
+        assert!(undo.contains(ROLLBACK_SERVICE_MARKER), "{undo}");
+
+        assert!(steps
+            .iter()
+            .any(|s| matches!(s.kind, StepKind::Http { .. })));
+
+        // Validation rejects bad modes, bad git_refs, and local-shipping keys.
+        for bad in [
+            "mode: unknown",
+            "git_ref: a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
+            "mode: remote_checkout\ngit_ref: main",
+            "mode: remote_checkout\ngit_ref: deadbeef",
+            "mode: remote_checkout\nimage: {tag: app:latest}",
+            "mode: remote_checkout\ninclude: [extra.conf]",
+            "mode: remote_checkout\nenv_file: {literals: {A: one}}",
+        ] {
+            let v: Value = serde_yaml::from_str(bad).unwrap();
+            assert!(
+                validated_config(&v).is_err(),
+                "expected validation failure for:\n{bad}"
+            );
+        }
     }
 }

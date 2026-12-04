@@ -124,6 +124,10 @@
           "description": "`StrictHostKeyChecking` value, e.g. yes, no or accept-new.",
           "type": "string"
         },
+        "known_hosts": {
+          "description": "Per-run known_hosts file (`UserKnownHostsFile`). Enforces strict host-key pinning (`StrictHostKeyChecking=yes`, `GlobalKnownHostsFile=/dev/null`).",
+          "type": "string"
+        },
         "jump": { "description": "ProxyJump host (`-J`), for a bastion.", "type": "string" },
         "options": {
           "description": "Escape hatch: extra raw ssh arguments.",
@@ -378,6 +382,15 @@
     "dockerComposeConfig": {
       "type": "object",
       "properties": {
+        "mode": {
+          "description": "Execution mode: `ship` (default, build and ship Compose files from the local checkout) or `remote_checkout` (build and run directly from the checkout already on the target).",
+          "enum": ["ship", "remote_checkout"]
+        },
+        "git_ref": {
+          "description": "Exact 40- or 64-character hex commit SHA to check out detached during `mode: remote_checkout` build and start, restoring the prior branch on exit.",
+          "type": "string",
+          "pattern": "^([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$"
+        },
         "files": { "description": "Compose files, shipped byte-for-byte.", "$ref": "#/definitions/stringList" },
         "project": { "description": "Compose project name (default the app name).", "type": "string" },
         "build": { "description": "Force (true) or skip (false) the local image build.", "type": "boolean" },
