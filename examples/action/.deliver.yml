@@ -1,0 +1,22 @@
+# Fixture for the GitHub Action self-test. Nothing here is deployed:
+# the workflow only runs `validate` and `plan`.
+version: 1
+app: action-fixture
+
+defaults:
+  target: production
+
+targets:
+  production:
+    host: deploy.example.com
+    user: deploy
+    port: 22
+    dir: /var/apps/action-fixture
+
+services:
+  web:
+    deployer: hugo
+    config:
+      source: site
+      minify: true
+      remote_subdir: web

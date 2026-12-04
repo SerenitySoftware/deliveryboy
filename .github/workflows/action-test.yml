@@ -1,0 +1,53 @@
+name: Action self-test
+
+on:
+  push:
+    branches: [main]
+    paths: [action.yml, examples/action/**, .github/workflows/action-test.yml]
+  pull_request:
+    paths: [action.yml, examples/action/**, .github/workflows/action-test.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  action:
+    name: Action (${{ matrix.version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [latest, source]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.94.0
+        if: matrix.version == 'source'
+      - name: Validate the fixture
+        id: validate
+        uses: ./
+        with:
+          command: validate
+          working-directory: examples/action
+          version: ${{ matrix.version }}
+      - name: Plan the fixture
+        uses: ./
+        with:
+          command: plan
+          args: --json
+          working-directory: examples/action
+          version: ${{ matrix.version }}
+      - name: Outputs are set
+        run: |
+          test "${{ steps.validate.outputs.exit-code }}" = 0
+          test -n "${{ steps.validate.outputs.version }}"
+      - name: A bad config fails the step
+        id: bad
+        continue-on-error: true
+        uses: ./
+        with:
+          command: validate
+          config: does-not-exist.yml
+          working-directory: examples/action
+          version: ${{ matrix.version }}
+      - name: Failure was reported
+        run: test "${{ steps.bad.outcome }}" = failure

@@ -1,0 +1,116 @@
+name: Delivery Boy
+description: Run the Delivery Boy CLI (`deliver`) from a workflow. Defaults to a read-only plan.
+author: Serenity Software
+branding:
+  icon: truck
+  color: orange
+
+inputs:
+  command:
+    description: >-
+      Delivery Boy subcommand to run: validate, plan, preflight, deploy,
+      verify, status, history, rollback, secrets, or any other `deliver`
+      subcommand. Defaults to `plan`, which executes nothing.
+    default: plan
+  args:
+    description: Extra arguments appended after the subcommand, split on whitespace (e.g. `--service web --json`).
+    default: ""
+  config:
+    description: Path to the config file, passed as `--config`. Empty means search up from working-directory.
+    default: ""
+  target:
+    description: Target name, passed as `--target`. Empty uses the config's `defaults.target`.
+    default: ""
+  working-directory:
+    description: Directory to run in.
+    default: .
+  version:
+    description: >-
+      Delivery Boy release to install, such as `0.4.1`, or `latest`. Use
+      `source` to build the CLI from the action's own checkout with cargo
+      (needs a Rust toolchain on the runner).
+    default: latest
+
+outputs:
+  version:
+    description: Output of `deliver --version` for the installed binary.
+    value: ${{ steps.run.outputs.version }}
+  exit-code:
+    description: Exit code of the `deliver` command (0 ok, 1 step failure, 2 config or usage error).
+    value: ${{ steps.run.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install deliver
+      shell: bash
+      env:
+        DB_VERSION: ${{ inputs.version }}
+        DB_ACTION_PATH: ${{ github.action_path }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        bindir="${RUNNER_TEMP}/deliveryboy-bin"
+        mkdir -p "$bindir"
+        if [ "$DB_VERSION" = "source" ]; then
+          cargo install --path "$DB_ACTION_PATH" --locked --root "${RUNNER_TEMP}/deliveryboy-root"
+          cp "${RUNNER_TEMP}/deliveryboy-root/bin/deliver" "$bindir/deliver"
+        else
+          case "${RUNNER_OS}-${RUNNER_ARCH}" in
+            Linux-X64)   triple=x86_64-unknown-linux-gnu ;;
+            Linux-ARM64) triple=aarch64-unknown-linux-gnu ;;
+            macOS-X64)   triple=x86_64-apple-darwin ;;
+            macOS-ARM64) triple=aarch64-apple-darwin ;;
+            *) echo "::error::No Delivery Boy release archive for ${RUNNER_OS}/${RUNNER_ARCH}. Use version: source on a runner with Rust."; exit 2 ;;
+          esac
+          repo=SerenitySoftware/deliveryboy
+          if [ "$DB_VERSION" = "latest" ]; then
+            tag=$(gh release view -R "$repo" --json tagName -q .tagName)
+          else
+            tag="v${DB_VERSION#v}"
+          fi
+          ver="${tag#v}"
+          archive="deliveryboy-${ver}-${triple}.tar.gz"
+          work=$(mktemp -d)
+          gh release download "$tag" -R "$repo" -p "$archive" -p SHA256SUMS -D "$work"
+          expected=$(awk -v f="$archive" '$2 == f {print $1}' "$work/SHA256SUMS")
+          [ -n "$expected" ] || { echo "::error::$archive is not listed in SHA256SUMS"; exit 2; }
+          if command -v sha256sum >/dev/null; then actual=$(sha256sum "$work/$archive" | awk '{print $1}')
+          else actual=$(shasum -a 256 "$work/$archive" | awk '{print $1}'); fi
+          [ "$actual" = "$expected" ] || { echo "::error::Checksum mismatch for $archive"; exit 2; }
+          tar -xzf "$work/$archive" -C "$work"
+          found=$(find "$work" -type f -name deliver | head -n1)
+          [ -n "$found" ] || { echo "::error::deliver binary not found in $archive"; exit 2; }
+          install -m 755 "$found" "$bindir/deliver"
+        fi
+        echo "$bindir" >> "$GITHUB_PATH"
+
+    - name: Run deliver
+      id: run
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        DB_COMMAND: ${{ inputs.command }}
+        DB_ARGS: ${{ inputs.args }}
+        DB_CONFIG: ${{ inputs.config }}
+        DB_TARGET: ${{ inputs.target }}
+      run: |
+        set -uo pipefail
+        export PATH="${RUNNER_TEMP}/deliveryboy-bin:$PATH"
+        echo "version=$(deliver --version)" >> "$GITHUB_OUTPUT"
+        cmd=(deliver)
+        [ -n "$DB_CONFIG" ] && cmd+=(--config "$DB_CONFIG")
+        [ -n "$DB_TARGET" ] && cmd+=(--target "$DB_TARGET")
+        cmd+=("$DB_COMMAND")
+        # Intentional word splitting of args; globbing disabled.
+        set -f
+        # shellcheck disable=SC2206
+        extra=($DB_ARGS)
+        set +f
+        cmd+=("${extra[@]+"${extra[@]}"}")
+        echo "::group::${cmd[*]}"
+        "${cmd[@]}"
+        code=$?
+        echo "::endgroup::"
+        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+        exit "$code"
