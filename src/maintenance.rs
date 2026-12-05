@@ -5,7 +5,7 @@ use crate::remote::{capture, nonce, shell_quote as q, stream};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, clap::ValueEnum)]
 pub enum Action {
@@ -266,15 +266,16 @@ pub fn configured(config: &Config) -> Vec<String> {
         .collect()
 }
 
-pub fn recovery(site: &Site) -> String {
+pub fn recovery(site: &Site, config_path: &Path) -> String {
     format!(
-        "deliver maintenance off --service {} --target {}",
+        "deliver maintenance off --service {} --target {} --config {}",
         q(&site.service),
-        q(&site.target_name)
+        q(&site.target_name),
+        q(&config_path.to_string_lossy())
     )
 }
 
-pub fn toggle(site: &Site, root: &Path, action: Action) -> Result<()> {
+pub fn toggle(site: &Site, root: &Path, config_path: &Path, action: Action) -> Result<()> {
     let sudo = if site.target.uses_sudo() { "sudo " } else { "" };
     let marker = q(&flag(&site.conf));
     if matches!(action, Action::Off) {
@@ -331,7 +332,7 @@ pub fn toggle(site: &Site, root: &Path, action: Action) -> Result<()> {
     )? {
         bail!(
             "maintenance on failed; check status, then {}",
-            recovery(site)
+            recovery(site, config_path)
         );
     }
     Ok(())
@@ -339,13 +340,14 @@ pub fn toggle(site: &Site, root: &Path, action: Action) -> Result<()> {
 
 pub struct Cover {
     pub sites: Vec<Site>,
+    pub config_path: PathBuf,
     pub armed: bool,
 }
 impl Drop for Cover {
     fn drop(&mut self) {
         if self.armed {
             for site in &self.sites {
-                crate::ui::note(format!("maintenance remains on where enabled for {} on {}; check deliver status; remove it with: {}", site.service, site.host, recovery(site)));
+                crate::ui::note(format!("maintenance remains on where enabled for {} on {}; check deliver status; remove it with: {}", site.service, site.host, recovery(site, &self.config_path)));
             }
         }
     }

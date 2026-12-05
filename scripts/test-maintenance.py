@@ -175,6 +175,7 @@ with tempfile.TemporaryDirectory(prefix="deliver-maintenance-") as tmp:
         config(pre="false")
         failed = cli("deploy", "--service", "migration", "--sha", "b" * 40, "--yes", expected=1)
         assert "maintenance remains on" in failed and "deliver maintenance off" in failed
+        assert "--config " in failed and str(root / "config.yml") in failed
         expect_status(503)
         cli("maintenance", "off")
         config(verify="false")

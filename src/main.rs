@@ -2008,6 +2008,7 @@ fn cmd_deploy(
         notifications::send(&config, &root, &v, "started", None);
     }
     let mut cover = maintenance::Cover {
+        config_path: path.clone(),
         sites: if verify_only {
             Vec::new()
         } else {
@@ -2022,7 +2023,7 @@ fn cmd_deploy(
         ));
         if !dry_run {
             cover.armed = true;
-            maintenance::toggle(site, &build_root, maintenance::Action::On)?;
+            maintenance::toggle(site, &build_root, &path, maintenance::Action::On)?;
         }
     }
     let (release_plan, after_tag_plan): (Vec<_>, Vec<_>) =
@@ -2130,7 +2131,7 @@ fn cmd_deploy(
 
         for site in &cover.sites {
             if !dry_run {
-                maintenance::toggle(site, &root, maintenance::Action::Off)?;
+                maintenance::toggle(site, &root, &path, maintenance::Action::Off)?;
             }
             ui::detail(format!(
                 "maintenance off: {} (release checks passed)",
@@ -2265,7 +2266,7 @@ fn cmd_maintenance(
         lock::Taken::Failed(_) => anyhow::bail!("could not lock the maintenance target"),
     };
     for site in sites {
-        maintenance::toggle(&site, &root, action)?;
+        maintenance::toggle(&site, &root, &path, action)?;
     }
     Ok(0)
 }
