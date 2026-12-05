@@ -312,6 +312,7 @@
         "after": { "description": "Alias of `post`.", "type": "array", "items": { "$ref": "#/definitions/rawStep" } },
         "config": { "description": "Deployer-specific settings.", "type": "object" },
         "verify": { "type": "array", "items": { "$ref": "#/definitions/verifyCheck" } },
+        "maintenance": { "description": "Managed nginx service covering this release until verify and soak pass.", "type": "string" },
         "soak": { "$ref": "#/definitions/soak" },
         "logs": { "$ref": "#/definitions/logs" }
       },
@@ -454,6 +455,14 @@
     "nginxVhostConfig": {
       "type": "object",
       "properties": {
+        "maintenance": {
+          "type": "object", "additionalProperties": false, "required": ["health_path"],
+          "properties": {
+            "health_path": { "type": "string", "pattern": "^/[A-Za-z0-9/_.-]+$" },
+            "page": { "type": "string" },
+            "retry_after": { "type": "integer", "minimum": 1, "maximum": 4294967295 }
+          }
+        },
         "conf": { "description": "One vhost file (or use `vhosts:`).", "type": "string" },
         "vhosts": {
           "description": "Several vhosts, each with its own domains.",

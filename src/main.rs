@@ -13,6 +13,7 @@ mod interrupt;
 mod live_exec;
 mod lock;
 mod logs;
+mod maintenance;
 mod notifications;
 mod plan;
 mod preflight;
@@ -202,6 +203,14 @@ enum Commands {
         #[arg(long, add = ArgValueCompleter::new(completions::services))]
         service: Vec<String>,
     },
+    /// Cover visitors during planned maintenance (managed nginx services)
+    Maintenance {
+        #[arg(value_enum)]
+        action: maintenance::Action,
+        /// Select nginx services (default: all configured nginx services)
+        #[arg(long)]
+        service: Vec<String>,
+    },
     /// Show what is live on the target right now
     Status {
         #[arg(long, add = ArgValueCompleter::new(completions::services))]
@@ -380,6 +389,7 @@ fn run(cli: &Cli) -> Result<i32> {
             args, service, false, true, true, None, None, false, true, false,
         ),
         Commands::Status { service, json } => cmd_readback(args, service, Readback::Status, *json),
+        Commands::Maintenance { action, service } => cmd_maintenance(args, service, *action),
         Commands::History {
             service,
             limit,
@@ -1997,6 +2007,25 @@ fn cmd_deploy(
     if !verify_only && !dry_run {
         notifications::send(&config, &root, &v, "started", None);
     }
+    let mut cover = maintenance::Cover {
+        config_path: path.clone(),
+        sites: if verify_only {
+            Vec::new()
+        } else {
+            maintenance::automatic(&config, only)?
+        },
+        armed: false,
+    };
+    for site in &cover.sites {
+        ui::detail(format!(
+            "maintenance on: {} on {} (before release steps)",
+            site.service, site.host
+        ));
+        if !dry_run {
+            cover.armed = true;
+            maintenance::toggle(site, &build_root, &path, maintenance::Action::On)?;
+        }
+    }
     let (release_plan, after_tag_plan): (Vec<_>, Vec<_>) =
         plan.into_iter().partition(|service| !service.after_tag);
     let non_interactive = assume_yes || json;
@@ -2100,6 +2129,16 @@ fn cmd_deploy(
             }
         }
 
+        for site in &cover.sites {
+            if !dry_run {
+                maintenance::toggle(site, &root, &path, maintenance::Action::Off)?;
+            }
+            ui::detail(format!(
+                "maintenance off: {} (release checks passed)",
+                site.service
+            ));
+        }
+        cover.armed = false;
         ui::phase("Done");
         ui::ok(format!(
             "{} in {}",
@@ -2185,6 +2224,53 @@ fn cmd_readback(
     cmd_readback_with_summary(explicit, only, what, json, &mut None)
 }
 
+fn cmd_maintenance(
+    explicit: ConfigArgs<'_>,
+    only: &[String],
+    action: maintenance::Action,
+) -> Result<i32> {
+    let (config, path) = load_announced(explicit)?;
+    let root = repo_root(&path);
+    let names = if only.is_empty() {
+        maintenance::configured(&config)
+    } else {
+        only.to_vec()
+    };
+    let sites = maintenance::sites(&config, &names)?;
+    anyhow::ensure!(
+        !sites.is_empty(),
+        "no nginx services configure maintenance.health_path"
+    );
+    let v = version::resolve(&root, None);
+    let plan: Vec<_> = sites
+        .iter()
+        .map(|site| plan::ServicePlan {
+            service: site.service.clone(),
+            target: site.target_name.clone(),
+            host: site.host.clone(),
+            steps: Vec::new(),
+            after_tag: false,
+            soak: None,
+        })
+        .collect();
+    let _held = match lock::acquire(
+        &plan,
+        &config.targets,
+        &lock::Identity::new(&plan, &v),
+        false,
+    ) {
+        lock::Taken::Held(guard) => guard,
+        lock::Taken::Busy(_) => anyhow::bail!(
+            "a release holds the target lock; wait for it before changing maintenance"
+        ),
+        lock::Taken::Failed(_) => anyhow::bail!("could not lock the maintenance target"),
+    };
+    for site in sites {
+        maintenance::toggle(&site, &root, &path, action)?;
+    }
+    Ok(0)
+}
+
 fn cmd_readback_with_summary(
     explicit: ConfigArgs<'_>,
     only: &[String],
@@ -2204,7 +2290,15 @@ fn cmd_readback_with_summary(
             .as_ref()
             .and_then(|r| r.version_from.as_deref()),
     );
-    let plan = plan::build(&config, only, &root, &v)?;
+    // Include the covering ingress even when it is disabled for ordinary
+    // releases, so a selected app cannot hide its target's maintenance state.
+    let mut readback_services = plan::selected(&config, only)?;
+    for site in maintenance::automatic(&config, only)? {
+        if !readback_services.contains(&site.service) {
+            readback_services.push(site.service);
+        }
+    }
+    let plan = plan::build(&config, &readback_services, &root, &v)?;
     let requests = readback::collect(&plan);
     if requests.is_empty() {
         ui::phase("Nothing to read back");

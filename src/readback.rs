@@ -70,6 +70,7 @@ pub struct Ingress {
     pub installed: Option<bool>,
     pub enabled: Option<bool>,
     pub nginx_test: Option<bool>,
+    pub maintenance: Option<bool>,
     pub certificates: Vec<Certificate>,
 }
 
@@ -109,6 +110,11 @@ fn ingress_probes(index: usize, states: &[IngressState], sudo: &str) -> Vec<Prob
                    if {sudo}test -f {conf}; then echo yes; else echo no; fi; \
                    if {sudo}test -L {link} && {sudo}test {link} -ef {conf}; then echo yes; else echo no; fi; fi"
             ),
+        });
+        let marker = shell_quote(&crate::maintenance::flag(&state.conf_path));
+        probes.push(Probe {
+            key: format!("{index}:maintenance:{v}"),
+            snippet: format!("if ! {sudo}test -d /; then echo unknown; elif {sudo}test -f {marker}; then echo yes; else echo no; fi"),
         });
         for (c, name) in state.cert_names.iter().enumerate() {
             let path = shell_quote(&format!("/etc/letsencrypt/live/{name}/fullchain.pem"));
@@ -159,6 +165,11 @@ fn parse_ingress(
                 installed: yes_no(fields.first().copied()),
                 enabled: yes_no(fields.get(1).copied()),
                 nginx_test: yes_no(answers.get(&format!("{index}:nginx")).map(|s| s.trim())),
+                maintenance: yes_no(
+                    answers
+                        .get(&format!("{index}:maintenance:{v}"))
+                        .map(|s| s.trim()),
+                ),
                 certificates: state
                     .cert_names
                     .iter()
@@ -197,6 +208,14 @@ fn render_ingress(ingress: &[Ingress]) -> String {
         None => "unknown",
     };
     for site in ingress {
+        out.push_str(&format!(
+            "    maintenance   {}\n",
+            match site.maintenance {
+                Some(true) => "ON",
+                Some(false) => "off",
+                None => "unknown",
+            }
+        ));
         out.push_str(&format!(
             "    vhost         {} · installed {} · enabled {} ({})\n",
             site.conf_path,
