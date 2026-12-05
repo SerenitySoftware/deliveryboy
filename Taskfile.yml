@@ -1,6 +1,18 @@
 version: '3'
 
 tasks:
+  release:test:checks-and-builds:
+    desc: Test concurrent release checks and publication order without publishing
+    cmds:
+      - PYTHONDONTWRITEBYTECODE=1 python3 scripts/release/test-checks-and-builds.py
+  release:package:check:
+    desc: Check crate packaging without publishing
+    cmds: ['cargo publish --dry-run --locked']
+  release:checks-and-builds:
+    desc: Run release checks and local archive builds together without publishing
+    cmds: ['scripts/release/checks-and-builds.sh {{.VERSION}} {{.WORK_DIR}}']
+    requires:
+      vars: [VERSION, WORK_DIR]
   fmt:
     desc: Check Rust formatting
     cmds: ['PATH="$HOME/.cargo/bin:$PATH" cargo fmt --all -- --check']
