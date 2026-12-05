@@ -23,6 +23,46 @@ It replaces `defaults.target` for this run, so every service without its own `ta
 
 `deliver --version` prints the CLI version. `deliver --help` and `deliver COMMAND --help` show the installed command surface.
 
+## `deliver exec`
+
+Run a program on one service's live target using the config's SSH user, key,
+port and host checks:
+
+```bash
+deliver exec --target production web -- ls -la
+deliver exec app --container api -- python manage.py migrate
+deliver exec app --container api -it -- python manage.py shell
+```
+
+Put all program arguments after `--`. Each argument stays literal; use
+`sh -c 'first && second'` when you want shell syntax. Normal runs close stdin,
+scrub stdout and stderr through the existing secrets scrubber, and return 0 on
+success, 1 on a command or connection failure, or 2 for config or usage errors.
+
+For `files` and `hugo`, exec changes into the current release directory. Plain
+file copies have no release directory and cannot use exec. Values in `config.env`
+reach the command, with version placeholders taken from the live deploy record.
+Target `sudo` applies to the command and its history writes.
+
+For `docker-compose`, exec uses the deployed Compose directory, files and project
+name. The command inherits the running container's rendered environment; exec
+does not upload today's local environment or restart containers. It selects the
+running Compose service with the same name as the Delivery Boy service, or the
+only running service. With several choices, pass `--container NAME`.
+
+`-it` requires a terminal and prints a warning: **raw terminal input and output
+bypass the secrets scrubber**. Only use it when you accept that console bytes can
+show secrets. Both flags must appear together.
+
+Each attempt appends a start and exit record to `.deliver/exec-history.tsv`,
+beside the service's deploy history (outside the served release). Records include
+UTC time, a run ID, the local operator, SSH user, service, command arguments and
+console mode. Known secrets are scrubbed before recording. An unwritable history
+stops the command; a start without an exit means its outcome is unknown. Exec
+records do not change the deploy rows shown by `deliver history` or `status`.
+Commands can change live data, so choose them with the same care as a manual
+console command. Exec accepts one service on one host; fleet exec is unavailable.
+
 ## `deliver completions`
 
 Print a completion script to stdout for `bash`, `zsh`, or `fish`. The command

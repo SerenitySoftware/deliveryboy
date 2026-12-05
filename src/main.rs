@@ -10,6 +10,7 @@ mod detect;
 mod exec;
 mod fleet;
 mod interrupt;
+mod live_exec;
 mod lock;
 mod logs;
 mod notifications;
@@ -111,6 +112,23 @@ enum FleetAction {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Run a command in one service's live release
+    Exec {
+        #[arg(add = ArgValueCompleter::new(completions::services))]
+        service: String,
+        /// Compose container service (required when the project is ambiguous)
+        #[arg(long)]
+        container: Option<String>,
+        /// Attach stdin; requires -t (raw bytes bypass the secrets scrubber)
+        #[arg(short = 'i', long, requires = "tty")]
+        interactive: bool,
+        /// Allocate a terminal; requires -i (raw bytes bypass the secrets scrubber)
+        #[arg(short = 't', long, requires = "interactive")]
+        tty: bool,
+        /// Program and arguments; use sh -c '...' for shell syntax
+        #[arg(last = true, required = true, num_args = 1..)]
+        command: Vec<String>,
+    },
     /// Print a shell completion script (source it in your shell startup file)
     Completions {
         #[arg(value_enum)]
@@ -287,6 +305,23 @@ fn run(cli: &Cli) -> Result<i32> {
         target: cli.target.as_deref(),
     };
     match &cli.command {
+        Commands::Exec {
+            service,
+            container,
+            interactive,
+            command,
+            ..
+        } => {
+            let (config, path) = load_announced(args)?;
+            live_exec::run(
+                &config,
+                &repo_root(&path),
+                service,
+                container.as_deref(),
+                *interactive,
+                command,
+            )
+        }
         Commands::Completions { shell } => {
             completions::generate(*shell, &mut std::io::stdout().lock())?;
             Ok(0)
