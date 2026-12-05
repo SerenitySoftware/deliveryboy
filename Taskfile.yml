@@ -58,6 +58,18 @@ tasks:
         -e HOMEBREW_DEVELOPER=1
         homebrew/brew:latest
         bash /src/scripts/release/test-homebrew.sh
+  install:test:
+    desc: Install, upgrade, uninstall and validate published archives on this machine (NEW=0.4.2 OLD=0.4.0)
+    cmds:
+      - sh scripts/release/test-install-published.sh '{{.NEW}}' '{{.OLD}}'
+    requires:
+      vars: [NEW]
+  install:test:linux:
+    desc: Same test on clean Debian containers, amd64 and arm64 (NEW=0.4.2 OLD=0.4.0)
+    requires:
+      vars: [NEW]
+    cmds:
+      - for p in linux/amd64 linux/arm64; do docker run --rm --platform "$p" -v '{{.ROOT_DIR}}/scripts/release:/s:ro' debian:bookworm-slim@sha256:abd67ffcfa541b485a3dff59865ab629aa048a6c613e639d36e7456b0b229241 sh -c 'apt-get update -qq >/dev/null && apt-get install -y -qq curl ca-certificates git unzip >/dev/null && sh /s/test-install-published.sh {{.NEW}} {{.OLD}}' || exit 1; done
   build:
     desc: Build the deliver CLI
     cmds:
