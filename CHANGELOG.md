@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- A composite GitHub Action (`action.yml`) that installs a checksum-verified
+  `deliver` release and runs a command in a workflow; see
+  `docs/github-action.md`.
+
 ## 0.4.2 — 2026-12-04
 
 ### Added

@@ -1,0 +1,38 @@
+# Copy to .github/workflows/deliver.yml in the repo you want to ship.
+name: Deliver
+
+on:
+  pull_request:          # every PR: check the config and show the plan
+  workflow_dispatch:     # manual: deploy
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: SerenitySoftware/deliveryboy@main   # pin to a release tag or commit SHA once one includes the action
+        with: { command: validate }
+      - uses: SerenitySoftware/deliveryboy@main
+        with: { command: plan }
+
+  deploy:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment: production   # require reviewers on this environment
+    steps:
+      - uses: actions/checkout@v5
+      - name: Load the SSH key
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H "${{ vars.DEPLOY_HOST }}" >> ~/.ssh/known_hosts
+      - uses: SerenitySoftware/deliveryboy@main
+        with:
+          command: deploy
+          target: production
+          args: --yes --dry-run   # drop --dry-run to ship for real
