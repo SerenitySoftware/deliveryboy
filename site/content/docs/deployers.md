@@ -47,6 +47,52 @@ Install nginx configuration safely. The managed mode can prepare Certbot, issue 
 
 Before installing, it copies the vhost it replaces to `.deliver/nginx/<site>.previous` under the target directory (or records that there was none). A later step that fails, Ctrl-C, or `deliver rollback` puts that vhost back — or removes the new one on a first install — and reloads nginx, so the previous release is served by its own configuration.
 
+### Maintenance during a release
+
+```yaml
+services:
+  ingress:
+    deployer: nginx-vhost
+    config:
+      conf: nginx/site.conf
+      maintenance:
+        health_path: /health
+        retry_after: 120       # seconds; default 120
+        # page: nginx/maintenance.html  # optional UTF-8 HTML, at most 64 KiB
+  web:
+    deployer: docker-compose
+    maintenance: ingress
+    config:
+      files: [docker-compose.yml]
+    verify:
+      - http: {url: "https://example.com/health"}
+```
+
+The nginx and app services must use the same target. The health path must be an
+exact path, such as `/health` or `/ready`, that the vhost already serves. Query
+strings do not affect the exemption. `/` cannot be the health path. Set this to
+the path your HTTP verification uses; nginx's normal health response passes
+through, including an unhealthy response.
+
+`maintenance: ingress` also works on a commands service that runs a migration.
+It requires `verify` checks. Delivery Boy turns the switch on before any release
+steps, including `pre`, and removes it after all services, verification, soak
+windows and after-tag steps succeed. A dry run prints the changes and writes
+nothing. A failure or interruption keeps maintenance on while app rollback runs
+and prints the command to remove it. Manual `on`/`off` works without a release.
+
+Delivery Boy adds a gate to each server block of the managed vhost. It reserves
+`$deliver_maintenance` (including names with this prefix), `@deliver_maintenance`,
+and internal status 599 for this handler. Visitors receive 503; app responses
+with status 503 keep their normal handler when maintenance is off.
+The gate turns off server-level file caching so the switch takes effect on each
+request. Remove an existing server-level `open_file_cache` directive before
+opting in; file caches inside locations can stay.
+The HTML file path is relative to the repo. Delivery Boy embeds it in the vhost;
+the switch lives beside the installed vhost, outside app releases, so
+an app rollback cannot remove it. Script-managed nginx does not support this
+option. This feature has no scheduler or page editor.
+
 ## `macos-app`
 
 Build, sign, notarize, and publish a macOS app and Sparkle appcast. Delivery Boy calls the platform tools instead of replacing them.

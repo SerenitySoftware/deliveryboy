@@ -117,6 +117,19 @@ or Hugo release, or in a running Compose container. Use `--container api` for a
 Compose project with several services. Normal output and command history scrub
 known secrets; opt-in `-it` consoles warn that raw bytes bypass the scrubber.
 
+## Planned maintenance
+
+For a managed nginx vhost, configure `config.maintenance.health_path` (for example,
+`/health`), then run `deliver maintenance on --service ingress`. Visitors get a
+“Back shortly” page with HTTP 503 and `Retry-After`; the health path stays live.
+`deliver maintenance off --service ingress` restores normal requests, and
+`deliver status --service ingress` shows the switch.
+
+Set `maintenance: ingress` on a Compose or migration service to cover a release
+from before its first step until verification succeeds. A failed release leaves
+maintenance on and prints the command to remove it. See the
+[maintenance settings](site/content/docs/deployers.md#maintenance-during-a-release).
+
 ## Every app on the box, one command
 
 The founding case is a handful of apps sharing one host, so `deliver fleet`
@@ -240,6 +253,9 @@ Each command selects rustup's tools, which read the project pin, even when
 Homebrew Cargo comes first in your shell. These assignments affect only that
 command. Rustup installs the pinned compiler and components on first use.
 Tests also need Hugo installed and on PATH, as in CI.
+
+`task test:maintenance` checks the maintenance commands against a disposable
+nginx container. It needs Docker and Python 3 and stops its container on exit.
 
 When updating the compiler, change both `rust-toolchain.toml` and the CLI
 job's `dtolnay/rust-toolchain` version in `.github/workflows/ci.yml`, then run
