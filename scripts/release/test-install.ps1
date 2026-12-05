@@ -47,7 +47,7 @@ function Invoke-Deliver([string[]]$Arguments, [bool]$Success = $true) {
   $stderr = Join-Path $work 'stderr.txt'
   # Start-Process handles expected native failures the same way in PowerShell 5 and 7.
   $process = Start-Process -FilePath (Join-Path $dest 'deliver.exe') -ArgumentList $Arguments -NoNewWindow -Wait -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
-  $output = ((Get-Content $stdout -Raw) + (Get-Content $stderr -Raw)).Trim()
+  $output = ([string](Get-Content $stdout -Raw) + [string](Get-Content $stderr -Raw)).Trim()
   if (($process.ExitCode -eq 0) -ne $Success) { throw "deliver $Arguments exited $($process.ExitCode): $output" }
   return $output
 }

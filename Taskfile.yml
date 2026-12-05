@@ -88,7 +88,6 @@ tasks:
       - cargo build --locked
   install:test:windows:
     desc: Test a published zip upgrade on native Windows without sh.exe (NEW=0.4.2 OLD=0.4.0)
-    platforms: [windows]
     requires:
       vars: [NEW, OLD]
     cmds:

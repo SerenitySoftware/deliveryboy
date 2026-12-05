@@ -19,6 +19,7 @@ Run the Windows test on a native Windows machine with PowerShell 5.1 or later:
 
 ```powershell
 task install:test:windows NEW=0.4.2 OLD=0.4.0
+# Task runs this on Windows only; elsewhere it fails instead of reporting a pass.
 # Without Task installed:
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/release/test-install.ps1 -Version 0.4.2 -OldVersion 0.4.0
 ```
