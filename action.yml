@@ -109,8 +109,9 @@ runs:
         set +f
         cmd+=("${extra[@]+"${extra[@]}"}")
         echo "::group::${cmd[*]}"
-        "${cmd[@]}"
-        code=$?
+        # GitHub starts bash with -e; catch failure so outputs are still written.
+        code=0
+        "${cmd[@]}" || code=$?
         echo "::endgroup::"
         echo "exit-code=$code" >> "$GITHUB_OUTPUT"
         exit "$code"
