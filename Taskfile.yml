@@ -1,6 +1,12 @@
 version: '3'
 
 tasks:
+  test:exec:
+    desc: Test live exec with local releases and fake transports
+    cmds: ['cargo test --locked --test live_exec']
+  fmt:write:
+    desc: Format Rust source
+    cmds: ['cargo fmt --all']
   release:test:checks-and-builds:
     desc: Test concurrent release checks and publication order without publishing
     cmds:

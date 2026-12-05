@@ -112,6 +112,11 @@ never rendered as "nothing is deployed".
 own `docker compose` invocation, and any other service with the `logs:` block
 that says where its logs are.
 
+`deliver exec web -- <program> <args>` runs a one-off command in the live files
+or Hugo release, or in a running Compose container. Use `--container api` for a
+Compose project with several services. Normal output and command history scrub
+known secrets; opt-in `-it` consoles warn that raw bytes bypass the scrubber.
+
 ## Every app on the box, one command
 
 The founding case is a handful of apps sharing one host, so `deliver fleet`
