@@ -8,6 +8,18 @@
   `deliver` release and runs a command in a workflow; see
   `docs/github-action.md`.
 
+## 0.4.2 — 2026-12-04
+
+### Added
+
+- Remote-checkout Compose deployments can roll back. `deliver deploy` can
+  print JSON (`--json`), takes `--sha`, and honours `ssh.known_hosts`.
+
+### Changed
+
+- CI runs on `main` and pull requests only, and replaces a run that a newer
+  push supersedes.
+
 ## 0.4.1 — 2026-12-02
 
 ### Added
