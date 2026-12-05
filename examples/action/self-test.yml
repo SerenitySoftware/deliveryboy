@@ -1,3 +1,5 @@
+# Non-running example: copy to .github/workflows/action-test.yml to opt in.
+# Keep the source checkout so uses: ./ tests this repository's action.
 name: Action self-test
 
 on:

@@ -38,6 +38,9 @@ A non-zero exit fails the step.
 
 ## Self-test
 
-`.github/workflows/action-test.yml` runs the action against
-[`examples/action`](../examples/action) with both the released binary and a source build,
-checks the outputs, and checks that a bad config fails the step.
+[`examples/action/self-test.yml`](../examples/action/self-test.yml) is a non-running
+example that checks the action against [`examples/action`](../examples/action) with
+both the released binary and a source build. It checks the outputs and that a bad
+config fails the step. To opt in for a repository containing this action and fixture,
+copy it to `.github/workflows/action-test.yml`; `uses: ./` tests that checkout.
+This repository does not enable the example as a workflow.
