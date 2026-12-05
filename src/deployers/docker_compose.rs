@@ -612,9 +612,10 @@ fn record_deploy_step(
 
 /// Compile a `mode: remote_checkout` Compose deploy: operates directly on the
 /// target checkout (`target.dir`) with no local Docker build or file shipping.
-/// Captures each service's prior image before `up -d --build`, restores all
-/// services atomically on rollback (`up -d --no-build`), unwinds a first
-/// release with `down --remove-orphans`, and reuses `.deliver/history.tsv`.
+/// Captures every service's prior image or absence before `up -d --build`.
+/// Rollback refuses partial snapshots, starts saved image IDs using the saved
+/// Compose config, and verifies every service before reporting success. Unwinds
+/// a first release with `down --remove-orphans`, and reuses `.deliver/history.tsv`.
 fn compile_remote_checkout(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
     let project = cfg_str(cfg, "project").unwrap_or_else(|| ctx.app.clone());
     let project_lower = project.to_ascii_lowercase();
@@ -628,6 +629,7 @@ fn compile_remote_checkout(cfg: &Value, ctx: &PlanContext) -> Result<Vec<Planned
         .map(|f| format!("-f {} ", path_arg(f)))
         .collect();
     let compose = format!("docker compose {compose_files}-p {project_q}");
+    let rollback_compose = format!("docker compose -p {project_q} -f \"$C\" -f \"$O\"");
     let deploy_id = &ctx.version.id;
     let deploy_id_q = shell_quote(deploy_id);
     let git_ref = cfg_str(cfg, "git_ref");
@@ -639,33 +641,42 @@ fn compile_remote_checkout(cfg: &Value, ctx: &PlanContext) -> Result<Vec<Planned
         PlannedStep::ssh(
             format!("snapshot remote services → {REMOTE_ROLLBACK_DIR}/{deploy_id}"),
             format!(
-                "set -e; cd {root_q}; {sudo}mkdir -p {REMOTE_ROLLBACK_DIR}; \
+                "set -e; umask 077; cd {root_q}; {sudo}mkdir -p {REMOTE_ROLLBACK_DIR}; \
                  M={REMOTE_ROLLBACK_DIR}/{deploy_id_q}.tsv; \
                  F={REMOTE_ROLLBACK_DIR}/{deploy_id_q}.first; \
-                 {sudo}rm -f \"$M\" \"$F\"; \
+                 C={REMOTE_ROLLBACK_DIR}/{deploy_id_q}.compose.yml; \
+                 O={REMOTE_ROLLBACK_DIR}/{deploy_id_q}.override.yml; \
+                 {sudo}rm -f \"$M\" \"$F\" \"$C\" \"$O\"; \
+                 CFG=$({sudo}{compose} config); \
+                 printf '%s\n' \"$CFG\" | {sudo}tee \"$C\" >/dev/null; \
+                 printf 'services:\n' | {sudo}tee \"$O\" >/dev/null; \
+                 {sudo}touch \"$M\"; \
+                 {sudo}chown \"$(id -u):$(id -g)\" \"$M\" \"$C\" \"$O\"; \
+                 {sudo}chmod 600 \"$M\" \"$C\" \"$O\"; \
                  SVCS=$({sudo}{compose} config --services); \
-                 IMGS=$({sudo}{compose} config --images 2>/dev/null || true); \
-                 IDX=0; COUNT=0; \
+                 [ -n \"$SVCS\" ] || {{ echo 'no Compose services found' >&2; exit 1; }}; \
+                 COUNT=0; \
                  for svc in $SVCS; do \
-                   IDX=$((IDX + 1)); \
-                   CFG_IMG=$(printf '%s\\n' \"$IMGS\" | sed -n \"${{IDX}}p\"); \
-                   CID=$({sudo}{compose} ps -q \"$svc\" 2>/dev/null | head -n 1 || true); \
+                   CIDS=$({sudo}{compose} ps -q \"$svc\"); \
+                   CID=$(printf '%s\\n' \"$CIDS\" | head -n 1); \
                    IMG_ID=''; ORIG_IMG=''; \
                    if [ -n \"$CID\" ]; then \
-                     IMG_ID=$({sudo}docker inspect --format '{{{{.Image}}}}' \"$CID\" 2>/dev/null || true); \
-                     ORIG_IMG=$({sudo}docker inspect --format '{{{{.Config.Image}}}}' \"$CID\" 2>/dev/null || true); \
-                   fi; \
-                   if [ -z \"$ORIG_IMG\" ]; then ORIG_IMG=\"$CFG_IMG\"; fi; \
-                   if [ -z \"$IMG_ID\" ] && [ -n \"$ORIG_IMG\" ]; then \
-                     if {sudo}docker image inspect \"$ORIG_IMG\" >/dev/null 2>&1; then \
-                       IMG_ID=$({sudo}docker image inspect --format '{{{{.Id}}}}' \"$ORIG_IMG\" 2>/dev/null || printf '%s' \"$ORIG_IMG\"); \
+                     IMG_ID=$({sudo}docker inspect --format '{{{{.Image}}}}' \"$CID\"); \
+                     [ -n \"$IMG_ID\" ] || {{ echo \"no image ID for $svc\" >&2; exit 1; }}; \
+                   else \
+                     ORIG_IMG=$({sudo}{compose} config --images \"$svc\"); \
+                     if [ -n \"$ORIG_IMG\" ] && {sudo}docker image inspect \"$ORIG_IMG\" >/dev/null 2>&1; then \
+                       IMG_ID=$({sudo}docker image inspect --format '{{{{.Id}}}}' \"$ORIG_IMG\"); \
                      fi; \
                    fi; \
-                   if [ -n \"$IMG_ID\" ] && [ -n \"$ORIG_IMG\" ]; then \
+                   if [ -n \"$IMG_ID\" ]; then \
                      RB_TAG={project_prefix}\"${{svc}}:deliver-rollback\"; \
                      {sudo}docker tag \"$IMG_ID\" \"$RB_TAG\"; \
-                     printf '%s\\t%s\\t%s\\t%s\\n' \"$svc\" \"$ORIG_IMG\" \"$IMG_ID\" \"$RB_TAG\" | {sudo}tee -a \"$M\" >/dev/null; \
+                     printf '%s\\t%s\\t%s\\t%s\\n' \"$svc\" present \"$IMG_ID\" \"$RB_TAG\" | {sudo}tee -a \"$M\" >/dev/null; \
+                     printf '  \"%s\":\n    image: \"%s\"\n' \"$svc\" \"$IMG_ID\" | {sudo}tee -a \"$O\" >/dev/null; \
                      COUNT=$((COUNT + 1)); \
+                   else \
+                     printf '%s\\tabsent\\t-\\t-\\n' \"$svc\" | {sudo}tee -a \"$M\" >/dev/null; \
                    fi; \
                  done; \
                  if [ \"$COUNT\" -eq 0 ]; then \
@@ -728,34 +739,44 @@ fn compile_remote_checkout(cfg: &Value, ctx: &PlanContext) -> Result<Vec<Planned
         "set -e; cd {root_q}; \
          F={REMOTE_ROLLBACK_DIR}/{deploy_id_q}.first; \
          M={REMOTE_ROLLBACK_DIR}/{deploy_id_q}.tsv; \
+         C={REMOTE_ROLLBACK_DIR}/{deploy_id_q}.compose.yml; \
+         O={REMOTE_ROLLBACK_DIR}/{deploy_id_q}.override.yml; \
          if [ -e \"$F\" ]; then \
            {sudo}{compose} down --remove-orphans; \
            {first_record}; \
            echo \"first release: brought \"'{project}'\" down — nothing is served until a release passes its checks\"; \
          else \
-           if [ ! -s \"$M\" ]; then \
-             M=$(ls -1 {REMOTE_ROLLBACK_DIR}/*.tsv 2>/dev/null | LC_ALL=C sort | tail -n 1 || true); \
-           fi; \
-           if [ -z \"$M\" ] || [ ! -s \"$M\" ]; then \
-             echo 'no rollback image manifest recorded' >&2; exit 1; \
+           if [ ! -s \"$M\" ] || [ ! -s \"$C\" ] || [ ! -s \"$O\" ]; then \
+             echo 'no complete rollback snapshot recorded for this deploy' >&2; exit 1; \
            fi; \
            TAB=$(printf '\\t'); \
            MISSING=''; \
-           while IFS=\"$TAB\" read -r svc orig img_id rb_tag; do \
+           while IFS=\"$TAB\" read -r svc state img_id rb_tag; do \
              [ -z \"$svc\" ] && continue; \
-             {sudo}docker image inspect \"$rb_tag\" >/dev/null 2>&1 || MISSING=\"$MISSING $svc\"; \
+             if [ \"$state\" != present ] || [ -z \"$img_id\" ] || \
+                ! {sudo}docker image inspect \"$rb_tag\" >/dev/null 2>&1 || \
+                ! {sudo}docker image inspect \"$img_id\" >/dev/null 2>&1; then \
+               MISSING=\"$MISSING $svc\"; \
+             fi; \
            done < \"$M\"; \
            if [ -n \"$MISSING\" ]; then \
              echo \"no rollback image recorded for:$MISSING\" >&2; exit 1; \
            fi; \
+           {sudo}{rollback_compose} up -d --no-build --remove-orphans --pull never; \
+           while IFS=\"$TAB\" read -r svc state img_id rb_tag; do \
+             CIDS=$({sudo}{rollback_compose} ps -q \"$svc\"); \
+             [ -n \"$CIDS\" ] || {{ echo \"rollback did not start $svc\" >&2; exit 1; }}; \
+             for cid in $CIDS; do \
+               ACTUAL=$({sudo}docker inspect --format '{{{{.Image}}}}' \"$cid\"); \
+               [ \"$ACTUAL\" = \"$img_id\" ] || {{ echo \"rollback image mismatch for $svc\" >&2; exit 1; }}; \
+             done; \
+           done < \"$M\"; \
            RESTORED=''; \
-           while IFS=\"$TAB\" read -r svc orig img_id rb_tag; do \
+           while IFS=\"$TAB\" read -r svc state img_id rb_tag; do \
              [ -z \"$svc\" ] && continue; \
-             {sudo}docker tag \"$rb_tag\" \"$orig\"; \
              printf '{ROLLBACK_SERVICE_MARKER}\\t%s\\t%s\\n' \"$svc\" \"$rb_tag\"; \
              if [ -z \"$RESTORED\" ]; then RESTORED=\"$svc\"; else RESTORED=\"$RESTORED, $svc\"; fi; \
            done < \"$M\"; \
-           {sudo}{compose} up -d --no-build --remove-orphans; \
            {unwind_record}; \
            echo \"rolled back to previous images ($RESTORED)\"; \
          fi",
@@ -790,8 +811,11 @@ fn compile_remote_checkout(cfg: &Value, ctx: &PlanContext) -> Result<Vec<Planned
             format!("prune old rollback manifests (keep {keep_manifests})"),
             format!(
                 "cd {root_q}/{REMOTE_ROLLBACK_DIR} 2>/dev/null || exit 0; \
-                 ls -1 -- *.tsv *.first 2>/dev/null | LC_ALL=C sort -r | tail -n +{next} \
-                   | xargs -r {sudo}rm -f; \
+                 ls -1 -- *.tsv 2>/dev/null | LC_ALL=C sort -r | tail -n +{next} \
+                   | while read -r old; do \
+                       stem=${{old%.tsv}}; \
+                       {sudo}rm -f \"$old\" \"$stem.first\" \"$stem.compose.yml\" \"$stem.override.yml\"; \
+                     done; \
                  echo \"kept newest {keep_manifests}\"",
                 next = keep_manifests + 1,
             ),
