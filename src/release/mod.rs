@@ -358,7 +358,7 @@ impl Session<'_> {
     }
 }
 fn git(root: &Path, args: &[&str]) -> Result<String> {
-    let mut argv = vec!["git".into()];
+    let mut argv = vec!["git".into(), "-c".into(), "core.fsmonitor=false".into()];
     argv.extend(args.iter().map(|s| s.to_string()));
     Ok(String::from_utf8(Runner::default().capture(&argv, root)?)?)
 }
