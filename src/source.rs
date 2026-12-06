@@ -19,14 +19,12 @@
 
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// Where `root` sits inside its git repository, as git spells it: `""` at the
 /// top, `"services/api/"` below it. `None` when `root` is not in a work tree.
 pub fn repo_prefix(root: &Path) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
+    let out = crate::version::git_command(root)
         .args(["rev-parse", "--show-prefix"])
         .stderr(Stdio::null())
         .output()
@@ -65,9 +63,7 @@ impl Export {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("could not create {}", parent.display()))?;
         }
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(checkout)
+        let out = crate::version::git_command(checkout)
             // The committed bytes, not this machine's rendering of them: with
             // `core.autocrlf` (Windows' default) a checkout turns LF into CRLF,
             // and a shell script shipped that way to a Linux target breaks. A
@@ -115,9 +111,7 @@ impl Drop for Export {
         if let Some(previous) = self.entered_from.take() {
             let _ = std::env::set_current_dir(previous);
         }
-        let removed = Command::new("git")
-            .arg("-C")
-            .arg(&self.checkout)
+        let removed = crate::version::git_command(&self.checkout)
             .args(["worktree", "remove", "--force"])
             .arg(&self.dir)
             .stdout(Stdio::null())
@@ -136,9 +130,7 @@ impl Drop for Export {
 /// Forget worktrees whose directories are gone — the copies of runs that were
 /// killed before they could clean up after themselves.
 pub fn prune(checkout: &Path) {
-    let _ = Command::new("git")
-        .arg("-C")
-        .arg(checkout)
+    let _ = crate::version::git_command(checkout)
         .args(["worktree", "prune"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())

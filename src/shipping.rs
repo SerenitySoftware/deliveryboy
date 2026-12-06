@@ -14,7 +14,6 @@
 
 use crate::readback::Status;
 use std::path::Path;
-use std::process::Command;
 
 /// How many commit lines to list before summarising the rest.
 const SHOWN: usize = 20;
@@ -45,12 +44,7 @@ pub struct Shipment {
 }
 
 fn git(root: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .output()
-        .ok()?;
+    let out = crate::version::git_command(root).args(args).output().ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).to_string())

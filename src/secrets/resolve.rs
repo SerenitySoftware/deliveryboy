@@ -402,9 +402,7 @@ impl Resolver {
                 continue;
             };
             let git = |args: &[&str]| {
-                Command::new("git")
-                    .arg("-C")
-                    .arg(&self.repo_root)
+                crate::version::git_command(&self.repo_root)
                     .args(args)
                     .arg("--")
                     .arg(path)

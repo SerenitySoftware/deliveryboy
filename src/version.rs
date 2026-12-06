@@ -77,13 +77,17 @@ impl DeployVersion {
     }
 }
 
+/// Build a `git` command targeting `root` with `core.fsmonitor=false` so
+/// repositories configured with `core.fsmonitor=true` (or an fsmonitor hook)
+/// cannot hang Delivery Boy's read-only and worktree subprocesses.
+pub(crate) fn git_command(root: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(root).args(["-c", "core.fsmonitor=false"]);
+    cmd
+}
+
 fn git(root: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .output()
-        .ok()?;
+    let out = git_command(root).args(args).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -136,9 +140,7 @@ pub fn head_commit(root: &Path) -> Option<String> {
 /// Whether git answers yes (exit 0) — for the questions it answers with an
 /// exit status and no output, like `merge-base --is-ancestor`.
 fn git_yes(root: &Path, args: &[&str]) -> bool {
-    Command::new("git")
-        .arg("-C")
-        .arg(root)
+    git_command(root)
         .args(args)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -403,9 +405,7 @@ pub fn tag_release(
         let mut note = Some("already tagged".into());
         if cfg.push {
             let remote = cfg.remote.clone().unwrap_or_else(|| "origin".into());
-            let out = Command::new("git")
-                .arg("-C")
-                .arg(root)
+            let out = git_command(root)
                 .args(["push", &remote, &name])
                 .output()
                 .map_err(|e| format!("git push failed: {e}"))?;
@@ -441,9 +441,7 @@ pub fn tag_release(
         args.push(name.clone());
     }
     args.push(version.git.sha.clone());
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
+    let out = git_command(root)
         .args(&args)
         .output()
         .map_err(|e| format!("git tag failed: {e}"))?;
@@ -458,9 +456,7 @@ pub fn tag_release(
     let mut note = None;
     if cfg.push {
         let remote = cfg.remote.clone().unwrap_or_else(|| "origin".into());
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(root)
+        let out = git_command(root)
             .args(["push", &remote, &name])
             .output()
             .map_err(|e| format!("git push failed: {e}"))?;
@@ -563,9 +559,7 @@ pub fn check_tag(
         return TagCheck::default();
     };
     let remote = cfg.remote.clone().unwrap_or_else(|| "origin".into());
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
+    let out = git_command(root)
         .args(["ls-remote", "--tags", &remote])
         // Both spellings: the tag itself, and the commit an annotated tag
         // names (`^{}`), which a pattern on the bare name does not match.
@@ -960,5 +954,99 @@ mod tag_check_tests {
         );
         assert_eq!(offers[2].version, "2.0.0");
         assert_eq!(offers[2].note, None);
+    }
+
+    #[test]
+    fn git_command_disables_fsmonitor() {
+        let root = Path::new("/tmp/deliver-fsmonitor-unit");
+        let cmd = super::git_command(root);
+        assert_eq!(cmd.get_program(), "git");
+        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                std::ffi::OsStr::new("-C"),
+                root.as_os_str(),
+                std::ffi::OsStr::new("-c"),
+                std::ffi::OsStr::new("core.fsmonitor=false"),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_helpers_disable_core_fsmonitor_on_repos_with_fsmonitor_configured() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = repo("fsmonitor-helpers");
+        let first = git(&dir, &["rev-parse", "HEAD~1"]);
+        let current = head(&dir);
+
+        // Configure a local core.fsmonitor hook that records any invocation.
+        let sentinel = dir.join(".fsmonitor-invoked");
+        let hook = dir.join(".git/fsmonitor-hook.sh");
+        std::fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\necho invoked > '{}'\nexit 1\n",
+                sentinel.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git(&dir, &["config", "core.fsmonitor", hook.to_str().unwrap()]);
+
+        // Also create an ignored dotenv file so Resolver::file_hygiene exercises git ls-files + check-ignore.
+        std::fs::write(dir.join(".gitignore"), ".env.local\n").unwrap();
+        std::fs::write(dir.join(".env.local"), "SECRET=1\n").unwrap();
+
+        // 1. version helpers
+        let info = super::git_info(&dir);
+        assert_eq!(info.sha, current);
+        assert!(info.dirty);
+        assert_eq!(super::head_commit(&dir).as_deref(), Some(current.as_str()));
+        assert_eq!(tag_commit(&dir, "v1.0.0").as_deref(), Some(first.as_str()));
+        let check = check_tag(&dir, "v1.0.0", &current, None);
+        assert_eq!(
+            check.clash,
+            Some(TagClash::Local {
+                commit: first.clone()
+            })
+        );
+
+        // 2. source helpers (repo_prefix, worktree Export create/drop, prune)
+        assert_eq!(crate::source::repo_prefix(&dir).as_deref(), Some(""));
+        let export_dir = std::env::temp_dir().join("deliver-fsmonitor-export");
+        {
+            let export = crate::source::Export::create(&dir, &current, &export_dir).unwrap();
+            assert!(export.root.join("b").exists());
+        }
+        crate::source::prune(&dir);
+
+        // 3. shipping helper
+        match crate::shipping::range(&dir, &first, &current) {
+            crate::shipping::Range::Known { ahead, behind } => {
+                assert_eq!(ahead.len(), 1);
+                assert_eq!(behind, 0);
+            }
+            other => panic!("expected known shipping range, got {other:?}"),
+        }
+
+        // 4. secrets::resolve::Resolver::file_hygiene
+        let resolver = crate::secrets::resolve::Resolver::new(
+            vec![crate::secrets::resolve::Provider::File {
+                path: ".env.local".into(),
+            }],
+            &dir,
+        );
+        assert!(resolver.file_hygiene().is_empty());
+
+        assert!(
+            !sentinel.exists(),
+            "core.fsmonitor hook should never be invoked by Delivery Boy git helpers"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&export_dir);
     }
 }
