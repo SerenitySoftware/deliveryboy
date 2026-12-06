@@ -19,7 +19,8 @@ case "$status" in
     echo "deliveryboy $version is already on crates.io"
     ;;
   404)
-    cargo publish --locked
+    # .deliver.yml already ran `cargo publish --dry-run --locked` on this commit.
+    cargo publish --locked --no-verify
     ;;
   *)
     echo "crates.io returned HTTP $status while checking deliveryboy $version" >&2

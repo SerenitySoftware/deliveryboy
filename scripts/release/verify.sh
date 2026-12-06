@@ -41,7 +41,28 @@ mkdir "$release_root"
 gh release download "$tag" --repo SerenitySoftware/deliveryboy --dir "$release_root"
 scripts/release/check-artifacts.sh "$version" "$release_root"
 
-cargo install deliveryboy --version "$version" --locked --root "$install_root"
-"$install_root/bin/deliver" --version
+os=$(uname -s)
+arch=$(uname -m)
+case "$os:$arch" in
+  Darwin:arm64|Darwin:aarch64) host_target="aarch64-apple-darwin" ;;
+  Darwin:x86_64) host_target="x86_64-apple-darwin" ;;
+  Linux:arm64|Linux:aarch64) host_target="aarch64-unknown-linux-gnu" ;;
+  Linux:x86_64|Linux:amd64) host_target="x86_64-unknown-linux-gnu" ;;
+  *)
+    echo "unsupported host platform for archive check: $os $arch" >&2
+    exit 1
+    ;;
+esac
 
-echo "deliveryboy $version is published, checksummed, and installs deliver"
+archive_name="deliveryboy-$version-$host_target"
+extract_root="$install_root/extract"
+mkdir "$extract_root"
+tar -C "$extract_root" -xzf "$release_root/$archive_name.tar.gz"
+installed_version=$("$extract_root/$archive_name/deliver" --version)
+printf '%s\n' "$installed_version"
+if [ "$installed_version" != "deliver $version" ]; then
+  echo "unexpected deliver --version output: $installed_version (expected: deliver $version)" >&2
+  exit 1
+fi
+
+echo "deliveryboy $version is published, checksummed, and runs deliver from the release archive"
