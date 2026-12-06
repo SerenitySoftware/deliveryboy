@@ -1749,6 +1749,21 @@ fn version_announced_explicit(config: &config::Config, sha: &str) -> version::De
 }
 
 fn deploy_outcome_json(v: &version::DeployVersion, outcome: &exec::Outcome) -> serde_json::Value {
+    let steps: Vec<serde_json::Value> = outcome
+        .steps
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "service": secrets::redact::scrub(&s.service),
+                "step": secrets::redact::scrub(&s.step),
+                "kind": secrets::redact::scrub(&s.kind),
+                "ok": s.ok,
+                "duration_ms": s.duration_ms,
+                "elapsed": s.elapsed,
+                "detail": s.detail.as_deref().map(secrets::redact::scrub),
+            })
+        })
+        .collect();
     let rollback_steps: Vec<serde_json::Value> = outcome
         .rollback_steps
         .iter()
@@ -1778,6 +1793,7 @@ fn deploy_outcome_json(v: &version::DeployVersion, outcome: &exec::Outcome) -> s
         "abandoned": outcome.abandoned,
         "rolled_back": outcome.rolled_back,
         "rollback_failed": outcome.rollback_failed,
+        "steps": steps,
         "rollback_steps": rollback_steps,
     })
 }
@@ -2085,6 +2101,7 @@ fn cmd_deploy(
                         failed_step: Some("release tag".to_string()),
                         interrupted: false,
                         abandoned: false,
+                        steps: outcome.steps.clone(),
                         rollback_steps: Vec::new(),
                     };
                     json_sink.emit(&deploy_outcome_json(&v, &tag_fail));
