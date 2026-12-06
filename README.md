@@ -265,6 +265,8 @@ When updating the compiler, change both `rust-toolchain.toml` and the CLI
 job's `dtolnay/rust-toolchain` version in `.github/workflows/ci.yml`, then run
 these checks and the three CI platforms.
 
+Release scripts keep compiled Cargo dependencies in `~/Library/Caches/deliveryboy-release-target` (or `${XDG_CACHE_HOME:-$HOME/.cache}/deliveryboy-release-target` on Linux); clear it with `rm -rf ~/Library/Caches/deliveryboy-release-target` (and `docker buildx prune --filter type=exec.cachemount` for Docker release caches).
+
 ## License
 
 MIT

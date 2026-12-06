@@ -1,6 +1,14 @@
 #!/bin/sh
 set -eu
 
+if [ -z "${CARGO_TARGET_DIR:-}" ]; then
+  case "$(uname -s)" in
+    Darwin) CARGO_TARGET_DIR="$HOME/Library/Caches/deliveryboy-release-target" ;;
+    *) CARGO_TARGET_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/deliveryboy-release-target" ;;
+  esac
+fi
+export CARGO_TARGET_DIR
+
 version=${1:?usage: build-local.sh VERSION WORK_DIR}
 work=${2:?usage: build-local.sh VERSION WORK_DIR}
 mkdir -p "$work"
@@ -99,8 +107,8 @@ if [ "$status" -ne 0 ]; then
   exit "$status"
 fi
 
-target/aarch64-apple-darwin/release/deliver --version
-arch -x86_64 target/x86_64-apple-darwin/release/deliver --version
+"$CARGO_TARGET_DIR/aarch64-apple-darwin/release/deliver" --version
+arch -x86_64 "$CARGO_TARGET_DIR/x86_64-apple-darwin/release/deliver" --version
 
 for spec in \
   "linux/arm64:aarch64-unknown-linux-gnu" \
@@ -129,8 +137,8 @@ package_archive() {
   tar -C "$stage" -czf "$dist/$name.tar.gz" "$name"
 }
 
-package_archive aarch64-apple-darwin target/aarch64-apple-darwin/release/deliver
-package_archive x86_64-apple-darwin target/x86_64-apple-darwin/release/deliver
+package_archive aarch64-apple-darwin "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/deliver"
+package_archive x86_64-apple-darwin "$CARGO_TARGET_DIR/x86_64-apple-darwin/release/deliver"
 package_archive aarch64-unknown-linux-gnu "$work/docker-aarch64-unknown-linux-gnu/deliver"
 package_archive x86_64-unknown-linux-gnu "$work/docker-x86_64-unknown-linux-gnu/deliver"
 
