@@ -22,6 +22,17 @@ use std::io::Write;
 use std::process::Command;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StepOutcome {
+    pub service: String,
+    pub step: String,
+    pub kind: String,
+    pub ok: bool,
+    pub duration_ms: u64,
+    pub elapsed: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RollbackStepOutcome {
     pub label: String,
     pub ok: bool,
@@ -41,12 +52,14 @@ pub struct Outcome {
     pub interrupted: bool,
     /// A Ctrl-C during the unwind stopped it part-way.
     pub abandoned: bool,
+    /// Structured per-step outcomes, in execution order.
+    pub steps: Vec<StepOutcome>,
     /// Structured per-step rollback outcomes, in unwind order.
     pub rollback_steps: Vec<RollbackStepOutcome>,
 }
 
 impl Outcome {
-    fn success() -> Self {
+    fn success(steps: Vec<StepOutcome>) -> Self {
         Outcome {
             ok: true,
             rolled_back: 0,
@@ -54,11 +67,17 @@ impl Outcome {
             failed_step: None,
             interrupted: false,
             abandoned: false,
+            steps,
             rollback_steps: Vec::new(),
         }
     }
 
-    fn failed(failed_step: String, unwound: Unwound, interrupted: bool) -> Self {
+    fn failed(
+        failed_step: String,
+        unwound: Unwound,
+        interrupted: bool,
+        steps: Vec<StepOutcome>,
+    ) -> Self {
         Outcome {
             ok: false,
             rolled_back: unwound.done,
@@ -66,6 +85,7 @@ impl Outcome {
             failed_step: Some(failed_step),
             interrupted,
             abandoned: unwound.abandoned,
+            steps,
             rollback_steps: unwound.steps,
         }
     }
@@ -75,7 +95,15 @@ impl Outcome {
 /// scrubbed before emission.
 pub trait EventSink {
     fn step_started(&mut self, service: &str, step: &str, kind: &str, index: usize, total: usize);
-    fn step_finished(&mut self, service: &str, step: &str, ok: bool, detail: Option<&str>);
+    fn step_finished(
+        &mut self,
+        service: &str,
+        step: &str,
+        ok: bool,
+        duration_ms: u64,
+        elapsed: &str,
+        detail: Option<&str>,
+    );
     fn rollback_started(&mut self, count: usize, trigger_step: &str);
     fn rollback_step(&mut self, step: &RollbackStepOutcome);
 }
@@ -84,7 +112,7 @@ pub struct NoopSink;
 
 impl EventSink for NoopSink {
     fn step_started(&mut self, _: &str, _: &str, _: &str, _: usize, _: usize) {}
-    fn step_finished(&mut self, _: &str, _: &str, _: bool, _: Option<&str>) {}
+    fn step_finished(&mut self, _: &str, _: &str, _: bool, _: u64, _: &str, _: Option<&str>) {}
     fn rollback_started(&mut self, _: usize, _: &str) {}
     fn rollback_step(&mut self, _: &RollbackStepOutcome) {}
 }
@@ -119,12 +147,22 @@ impl<W: Write> EventSink for NdjsonSink<W> {
         }));
     }
 
-    fn step_finished(&mut self, service: &str, step: &str, ok: bool, detail: Option<&str>) {
+    fn step_finished(
+        &mut self,
+        service: &str,
+        step: &str,
+        ok: bool,
+        duration_ms: u64,
+        elapsed: &str,
+        detail: Option<&str>,
+    ) {
         self.emit(&serde_json::json!({
             "event": "step.finished",
             "service": scrub(service),
             "step": scrub(step),
             "ok": ok,
+            "duration_ms": duration_ms,
+            "elapsed": elapsed,
             "detail": detail.map(scrub),
         }));
     }
@@ -637,13 +675,14 @@ fn interrupted_at(
     non_interactive: bool,
     json_mode: bool,
     sink: &mut dyn EventSink,
+    steps: Vec<StepOutcome>,
 ) -> Outcome {
     let label = scrub(label);
     let trigger = format!("interrupted at {label}");
     eprintln!("\n✗ interrupted at: {label}");
     eprintln!("  stopping — later steps and services will not run.");
     let unwound = unwind(undoable, &trigger, non_interactive, json_mode, sink);
-    Outcome::failed(trigger, unwound, true)
+    Outcome::failed(trigger, unwound, true, steps)
 }
 
 /// `lock` is the deploy lock this run holds, refreshed before every step and
@@ -677,6 +716,7 @@ pub fn execute_with_options(
     let interrupted = || !dry_run && interrupt::count() > 0;
     // (label, undo command, target) for successful, reversible steps.
     let mut undoable: Vec<Undo> = Vec::new();
+    let mut steps: Vec<StepOutcome> = Vec::new();
 
     for sp in plan {
         let target = &targets[&sp.target];
@@ -700,6 +740,7 @@ pub fn execute_with_options(
                     non_interactive,
                     json_mode,
                     sink,
+                    steps,
                 ));
             }
             let label = step_label(step);
@@ -716,13 +757,36 @@ pub fn execute_with_options(
             if let Some(lock) = lock {
                 lock.refresh();
             }
+            let step_timer = crate::ui::Timer::start();
             let result = run_step(step, target, &sp.host, dry_run, non_interactive, json_mode)?;
+            let elapsed = step_timer.elapsed_duration();
+            let duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+            let elapsed_text = crate::ui::format_duration(elapsed);
+            if !json_mode {
+                println!("     done in {elapsed_text}");
+            }
             let finished_detail = if result.ok {
                 None
             } else {
                 Some(result.failure.clone().unwrap_or_else(|| step_detail(step)))
             };
-            sink.step_finished(&sp.service, &label, result.ok, finished_detail.as_deref());
+            sink.step_finished(
+                &sp.service,
+                &label,
+                result.ok,
+                duration_ms,
+                &elapsed_text,
+                finished_detail.as_deref(),
+            );
+            steps.push(StepOutcome {
+                service: scrub(&sp.service),
+                step: label.clone(),
+                kind: step.type_name().to_string(),
+                ok: result.ok,
+                duration_ms,
+                elapsed: elapsed_text,
+                detail: finished_detail.as_deref().map(scrub),
+            });
             if result.ok {
                 if let Some(undo) = &step.rollback {
                     undoable.push((label.clone(), undo.clone(), target.clone(), sp.host.clone()));
@@ -737,6 +801,7 @@ pub fn execute_with_options(
                     non_interactive,
                     json_mode,
                     sink,
+                    steps,
                 ));
             }
             if !result.ok {
@@ -756,7 +821,7 @@ pub fn execute_with_options(
                 };
                 // Travels on into the notification payload, so it leaves here
                 // already scrubbed.
-                return Ok(Outcome::failed(failed, unwound, false));
+                return Ok(Outcome::failed(failed, unwound, false, steps));
             }
         }
 
@@ -768,16 +833,24 @@ pub fn execute_with_options(
                     non_interactive,
                     json_mode,
                     sink,
+                    steps,
                 ));
             }
             let label = step_label(step);
             if !json_mode {
                 println!("    cleanup: {label}");
             }
+            let step_timer = crate::ui::Timer::start();
             // Never fail a good deploy over cleanup; just say so.
             match run_step(step, target, &sp.host, dry_run, non_interactive, json_mode) {
                 Ok(result) if result.ok => {}
                 _ => eprintln!("    (cleanup did not complete: {label})"),
+            }
+            if !json_mode {
+                println!(
+                    "     done in {}",
+                    crate::ui::format_duration(step_timer.elapsed_duration())
+                );
             }
         }
         if !json_mode {
@@ -795,6 +868,7 @@ pub fn execute_with_options(
                 non_interactive,
                 json_mode,
                 sink,
+                steps,
             ));
         }
         let unwound = if dry_run {
@@ -802,7 +876,7 @@ pub fn execute_with_options(
         } else {
             unwind(undoable, &failed, non_interactive, json_mode, sink)
         };
-        return Ok(Outcome::failed(failed, unwound, false));
+        return Ok(Outcome::failed(failed, unwound, false, steps));
     }
     if interrupted() {
         return Ok(interrupted_at(
@@ -811,9 +885,10 @@ pub fn execute_with_options(
             non_interactive,
             json_mode,
             sink,
+            steps,
         ));
     }
-    Ok(Outcome::success())
+    Ok(Outcome::success(steps))
 }
 
 /// When each soaking service's checks re-run, as seconds after the window
@@ -1533,5 +1608,66 @@ ssh:
             .iter()
             .any(|a| a == "GlobalKnownHostsFile=/dev/null"));
         assert!(interactive.iter().any(|a| a == "StrictHostKeyChecking=yes"));
+    }
+
+    #[test]
+    fn step_timing_is_recorded_for_passing_and_failing_steps() {
+        let _turn = interrupt::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(crate::ui::format_duration(Duration::from_millis(0)), "0.0s");
+        assert_eq!(
+            crate::ui::format_duration(Duration::from_millis(31_200)),
+            "31.2s"
+        );
+        assert_eq!(crate::ui::format_duration(Duration::from_secs(65)), "1m05s");
+        assert_eq!(
+            crate::ui::format_duration(Duration::from_secs(455)),
+            "7m35s"
+        );
+
+        let target: Target = serde_yaml::from_str("{method: local, dir: .}").unwrap();
+        let service_plan = vec![ServicePlan {
+            service: "app".into(),
+            target: "local".into(),
+            host: "127.0.0.1".into(),
+            steps: vec![
+                PlannedStep::command("$ true", "true"),
+                PlannedStep::command("$ false", "false"),
+                PlannedStep::command("$ echo skipped", "echo skipped"),
+            ],
+            after_tag: false,
+            soak: None,
+        }];
+        let targets = BTreeMap::from([("local".into(), target)]);
+        let mut buf: Vec<u8> = Vec::new();
+        let outcome = {
+            let mut sink = NdjsonSink::new(&mut buf);
+            execute_with_options(&service_plan, &targets, false, None, true, true, &mut sink)
+                .unwrap()
+        };
+
+        assert!(!outcome.ok);
+        assert_eq!(outcome.steps.len(), 2);
+        assert!(outcome.steps[0].ok);
+        assert_eq!(outcome.steps[0].step, "$ true");
+        assert!(outcome.steps[0].elapsed.ends_with('s'));
+        assert!(!outcome.steps[1].ok);
+        assert_eq!(outcome.steps[1].step, "$ false");
+        assert!(outcome.steps[1].elapsed.ends_with('s'));
+
+        let events: Vec<serde_json::Value> = String::from_utf8(buf)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let finished: Vec<&serde_json::Value> = events
+            .iter()
+            .filter(|e| e["event"] == "step.finished")
+            .collect();
+        assert_eq!(finished.len(), 2);
+        for (idx, event) in finished.iter().enumerate() {
+            assert_eq!(event["ok"], outcome.steps[idx].ok);
+            assert_eq!(event["duration_ms"], outcome.steps[idx].duration_ms);
+            assert_eq!(event["elapsed"], outcome.steps[idx].elapsed);
+        }
     }
 }

@@ -1749,6 +1749,21 @@ fn version_announced_explicit(config: &config::Config, sha: &str) -> version::De
 }
 
 fn deploy_outcome_json(v: &version::DeployVersion, outcome: &exec::Outcome) -> serde_json::Value {
+    let steps: Vec<serde_json::Value> = outcome
+        .steps
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "service": secrets::redact::scrub(&s.service),
+                "step": secrets::redact::scrub(&s.step),
+                "kind": secrets::redact::scrub(&s.kind),
+                "ok": s.ok,
+                "duration_ms": s.duration_ms,
+                "elapsed": s.elapsed,
+                "detail": s.detail.as_deref().map(secrets::redact::scrub),
+            })
+        })
+        .collect();
     let rollback_steps: Vec<serde_json::Value> = outcome
         .rollback_steps
         .iter()
@@ -1778,6 +1793,7 @@ fn deploy_outcome_json(v: &version::DeployVersion, outcome: &exec::Outcome) -> s
         "abandoned": outcome.abandoned,
         "rolled_back": outcome.rolled_back,
         "rollback_failed": outcome.rollback_failed,
+        "steps": steps,
         "rollback_steps": rollback_steps,
     })
 }
@@ -2032,7 +2048,7 @@ fn cmd_deploy(
     let mut json_sink = exec::NdjsonSink::new(std::io::stdout());
     let mut noop_sink = exec::NoopSink;
     let sink: &mut dyn exec::EventSink = if json { &mut json_sink } else { &mut noop_sink };
-    let outcome = exec::execute_with_options(
+    let mut outcome = exec::execute_with_options(
         &release_plan,
         &config.targets,
         dry_run,
@@ -2085,6 +2101,7 @@ fn cmd_deploy(
                         failed_step: Some("release tag".to_string()),
                         interrupted: false,
                         abandoned: false,
+                        steps: outcome.steps.clone(),
                         rollback_steps: Vec::new(),
                     };
                     json_sink.emit(&deploy_outcome_json(&v, &tag_fail));
@@ -2096,7 +2113,7 @@ fn cmd_deploy(
             } else {
                 "After tag"
             });
-            let finalized = exec::execute_with_options(
+            let mut finalized = exec::execute_with_options(
                 &after_tag_plan,
                 &config.targets,
                 dry_run,
@@ -2105,7 +2122,10 @@ fn cmd_deploy(
                 json,
                 sink,
             )?;
+            let mut combined_steps = std::mem::take(&mut outcome.steps);
+            combined_steps.append(&mut finalized.steps);
             if !finalized.ok {
+                finalized.steps = combined_steps;
                 ui::phase("Failed");
                 ui::note(if finalized.interrupted {
                     "the release tag exists, but the after-tag steps were interrupted (Ctrl-C)."
@@ -2127,6 +2147,7 @@ fn cmd_deploy(
                 }
                 return Ok(1);
             }
+            outcome.steps = combined_steps;
         }
 
         for site in &cover.sites {
