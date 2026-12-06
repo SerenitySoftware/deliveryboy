@@ -16,6 +16,10 @@ tasks:
     desc: Test concurrent release checks and publication order without publishing
     cmds:
       - PYTHONDONTWRITEBYTECODE=1 python3 scripts/release/test-checks-and-builds.py
+  release:test:build-local:
+    desc: Test concurrent local release builds without building or publishing
+    cmds:
+      - PYTHONDONTWRITEBYTECODE=1 python3 scripts/release/test-build-local.py
   release:package:check:
     desc: Check crate packaging without publishing
     cmds: ['cargo publish --dry-run --locked']
