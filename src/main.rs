@@ -2048,7 +2048,7 @@ fn cmd_deploy(
     let mut json_sink = exec::NdjsonSink::new(std::io::stdout());
     let mut noop_sink = exec::NoopSink;
     let sink: &mut dyn exec::EventSink = if json { &mut json_sink } else { &mut noop_sink };
-    let outcome = exec::execute_with_options(
+    let mut outcome = exec::execute_with_options(
         &release_plan,
         &config.targets,
         dry_run,
@@ -2113,7 +2113,7 @@ fn cmd_deploy(
             } else {
                 "After tag"
             });
-            let finalized = exec::execute_with_options(
+            let mut finalized = exec::execute_with_options(
                 &after_tag_plan,
                 &config.targets,
                 dry_run,
@@ -2122,7 +2122,10 @@ fn cmd_deploy(
                 json,
                 sink,
             )?;
+            let mut combined_steps = std::mem::take(&mut outcome.steps);
+            combined_steps.append(&mut finalized.steps);
             if !finalized.ok {
+                finalized.steps = combined_steps;
                 ui::phase("Failed");
                 ui::note(if finalized.interrupted {
                     "the release tag exists, but the after-tag steps were interrupted (Ctrl-C)."
@@ -2144,6 +2147,7 @@ fn cmd_deploy(
                 }
                 return Ok(1);
             }
+            outcome.steps = combined_steps;
         }
 
         for site in &cover.sites {
