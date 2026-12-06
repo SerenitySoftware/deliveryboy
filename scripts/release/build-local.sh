@@ -62,8 +62,8 @@ linux_arm64_pid=$!
 (
   echo "building x86_64-unknown-linux-gnu in local Docker"
   docker buildx build \
-    --platform "linux/amd64" \
-    --file scripts/release/Dockerfile \
+    --platform "linux/arm64" \
+    --file scripts/release/Dockerfile.linux-x86_64 \
     --progress plain \
     --output "type=local,dest=$work/docker-x86_64-unknown-linux-gnu" \
     .

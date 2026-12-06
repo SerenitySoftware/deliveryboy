@@ -84,6 +84,8 @@ if args[:2] == ["buildx", "build"]:
     dest = Path(output_arg.split("dest=", 1)[1])
     if "scripts/release/Dockerfile.windows" in args:
         target = "x86_64-pc-windows-gnu"
+    elif "scripts/release/Dockerfile.linux-x86_64" in args:
+        target = "x86_64-unknown-linux-gnu"
     else:
         platform = args[args.index("--platform") + 1]
         target = "aarch64-unknown-linux-gnu" if platform == "linux/arm64" else "x86_64-unknown-linux-gnu"
@@ -253,12 +255,28 @@ class BuildLocalTest(unittest.TestCase):
             idx = args.index("--progress")
             self.assertEqual(args[idx + 1], "plain")
 
+        # Linux x86_64 cross-compiles natively on linux/arm64 without amd64 emulation.
+        linux_x86_64_args = json.loads(files["build-x86_64-unknown-linux-gnu.args"])
+        self.assertEqual(
+            linux_x86_64_args[linux_x86_64_args.index("--platform") + 1],
+            "linux/arm64",
+        )
+        self.assertEqual(
+            linux_x86_64_args[linux_x86_64_args.index("--file") + 1],
+            "scripts/release/Dockerfile.linux-x86_64",
+        )
+
         # Post-wait version checks and Debian smoke runs executed.
         self.assertEqual(files["version-aarch64-apple-darwin.called"], "--version")
         self.assertEqual(files["version-x86_64-apple-darwin.called"], "--version")
         self.assertIn("arch.called", files)
         self.assertIn("smoke-aarch64-unknown-linux-gnu.args", files)
         self.assertIn("smoke-x86_64-unknown-linux-gnu.args", files)
+        smoke_x86_64_args = json.loads(files["smoke-x86_64-unknown-linux-gnu.args"])
+        self.assertEqual(
+            smoke_x86_64_args[smoke_x86_64_args.index("--platform") + 1],
+            "linux/amd64",
+        )
 
         # Five archives + SHA256SUMS exist and contain expected files.
         self.assertEqual(
