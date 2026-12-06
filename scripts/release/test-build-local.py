@@ -35,6 +35,7 @@ state = Path(os.environ["STATE"])
 args = sys.argv[1:]
 target = args[args.index("--target") + 1]
 (state / f"build-{target}.args").write_text(json.dumps(args))
+(state / f"build-{target}.target-dir").write_text(os.environ.get("CARGO_TARGET_DIR", ""))
 print(f"{target} stdout", flush=True)
 print(f"{target} stderr", file=sys.stderr, flush=True)
 
@@ -53,7 +54,7 @@ if target in os.environ.get("FAIL_TARGETS", "").split(","):
     (state / f"build-{target}.finished").touch()
     sys.exit(7)
 
-binary = Path("target") / target / "release" / "deliver"
+binary = Path(os.environ["CARGO_TARGET_DIR"]) / target / "release" / "deliver"
 binary.parent.mkdir(parents=True, exist_ok=True)
 binary.write_text(
     "#!/usr/bin/env python3\\n"
@@ -187,16 +188,21 @@ class BuildLocalTest(unittest.TestCase):
 
             state = root / "state"
             state.mkdir()
+            fake_home = root / "home"
+            fake_home.mkdir()
             work = root / "work dir"
             env = dict(
                 os.environ,
                 PATH=f"{tools}:{os.environ['PATH']}",
+                HOME=str(fake_home),
                 STUB_BIN=str(tools),
                 STATE=str(state),
                 ALL_TARGETS=",".join(TARGETS),
                 FAIL_TARGETS=",".join(failures),
                 SLOW_TARGET=slow,
             )
+            env.pop("CARGO_TARGET_DIR", None)
+            env.pop("XDG_CACHE_HOME", None)
             result = subprocess.run(
                 [str(release / SCRIPT.name), "0.0.0-test", str(work)],
                 cwd=root,
@@ -206,6 +212,12 @@ class BuildLocalTest(unittest.TestCase):
                 timeout=15,
             )
             files = {path.name: path.read_text() for path in state.iterdir()}
+            files["expected_target_dir"] = str(
+                fake_home / "Library/Caches/deliveryboy-release-target"
+                if os.uname().sysname == "Darwin"
+                else fake_home / ".cache/deliveryboy-release-target"
+            )
+            files["local_target_exists"] = str((root / "target").exists())
             dist = work / "release"
             dist_files = sorted(p.name for p in dist.iterdir()) if dist.exists() else []
             archives = {}
@@ -267,6 +279,10 @@ class BuildLocalTest(unittest.TestCase):
         )
 
         # Post-wait version checks and Debian smoke runs executed.
+        expected_target_dir = files["expected_target_dir"]
+        self.assertEqual(files["build-aarch64-apple-darwin.target-dir"], expected_target_dir)
+        self.assertEqual(files["build-x86_64-apple-darwin.target-dir"], expected_target_dir)
+        self.assertEqual(files["local_target_exists"], "False")
         self.assertEqual(files["version-aarch64-apple-darwin.called"], "--version")
         self.assertEqual(files["version-x86_64-apple-darwin.called"], "--version")
         self.assertIn("arch.called", files)

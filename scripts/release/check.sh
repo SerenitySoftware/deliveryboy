@@ -1,6 +1,14 @@
 #!/bin/sh
 set -eu
 
+if [ -z "${CARGO_TARGET_DIR:-}" ]; then
+  case "$(uname -s)" in
+    Darwin) CARGO_TARGET_DIR="$HOME/Library/Caches/deliveryboy-release-target" ;;
+    *) CARGO_TARGET_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/deliveryboy-release-target" ;;
+  esac
+fi
+export CARGO_TARGET_DIR
+
 version=${1:?usage: check.sh VERSION}
 package_id=$(cargo pkgid)
 cargo_version=${package_id##*#}

@@ -26,6 +26,7 @@ name = Path(sys.argv[0]).name
 step = sys.argv[1] if name == "cargo" else name
 state = Path(os.environ["STATE"])
 (state / (step + ".args")).write_text(json.dumps(sys.argv[1:]))
+(state / (step + ".target-dir")).write_text(os.environ.get("CARGO_TARGET_DIR", ""))
 print(step + " stdout", flush=True)
 print(step + " stderr", file=sys.stderr, flush=True)
 if step in ("fmt", "hugo"):
@@ -57,13 +58,23 @@ class ChecksAndBuildsTest(unittest.TestCase):
                 path.chmod(0o755)
             state = root / "state"
             state.mkdir()
+            fake_home = root / "home"
+            fake_home.mkdir()
             env = dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}",
+                       HOME=str(fake_home),
                        STATE=str(state), FAIL_STEPS=",".join(failures), SLOW_STEP=slow)
+            env.pop("CARGO_TARGET_DIR", None)
+            env.pop("XDG_CACHE_HOME", None)
             result = subprocess.run(
                 [str(release / SCRIPT.name), "1.2.3", "work dir"],
                 cwd=root, env=env, capture_output=True, timeout=10,
             )
             files = {path.name: path.read_bytes() for path in state.iterdir()}
+            files["expected_target_dir"] = (
+                str(fake_home / "Library/Caches/deliveryboy-release-target")
+                if os.uname().sysname == "Darwin"
+                else str(fake_home / ".cache/deliveryboy-release-target")
+            ).encode()
             work = root / "work dir"
             self.assertEqual(list(work.iterdir()), [], "temporary logs must be removed")
             return result, files, str(work)
@@ -87,6 +98,7 @@ class ChecksAndBuildsTest(unittest.TestCase):
         }
         for step, args in expected.items():
             self.assertEqual(json.loads(files[step + ".args"]), args)
+            self.assertEqual(files[step + ".target-dir"], files["expected_target_dir"])
             self.assertIn(step + ".finished", files)
 
     def test_each_failure_blocks_success_but_waits_for_other_group(self):
@@ -129,6 +141,37 @@ class ChecksAndBuildsTest(unittest.TestCase):
             "./scripts/release/publish-crate.sh {version}",
         ])
         self.assertIn("  after_tag:\n    - command: ./scripts/release/publish-github.sh {version} {work}\n", config)
+
+    def test_release_scripts_and_dockerfiles_configure_persistent_target_cache(self):
+        for script_name in (
+            "check.sh",
+            "checks-and-builds.sh",
+            "build-local.sh",
+            "publish-crate.sh",
+            "verify.sh",
+        ):
+            content = (ROOT / "scripts/release" / script_name).read_text()
+            self.assertIn("deliveryboy-release-target", content, script_name)
+            self.assertIn("export CARGO_TARGET_DIR", content, script_name)
+
+        dockerfiles = {
+            "Dockerfile": "aarch64-unknown-linux-gnu",
+            "Dockerfile.linux-x86_64": "x86_64-unknown-linux-gnu",
+            "Dockerfile.windows": "x86_64-pc-windows-gnu",
+        }
+        for dockerfile, target in dockerfiles.items():
+            content = (ROOT / "scripts/release" / dockerfile).read_text()
+            self.assertIn("ENV CARGO_TARGET_DIR=/cache/target", content, dockerfile)
+            self.assertIn(
+                f"id=deliveryboy-target-{target},target=/cache/target",
+                content,
+                dockerfile,
+            )
+            self.assertIn(
+                f"id=deliveryboy-cargo-registry-{target},target=/usr/local/cargo/registry",
+                content,
+                dockerfile,
+            )
 
 
 if __name__ == "__main__":
