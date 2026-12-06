@@ -18,10 +18,14 @@ deliver --version
 
 Cargo installs the command into its binary directory, normally `~/.cargo/bin`. Make sure that directory is on your `PATH`.
 
-Versioned macOS and Linux archives are also available from the GitHub release.
-Delivery Boy builds and tests them on the release operator's machine, then
-uploads them after pushing the release tag. Each release includes SHA-256
-checksums.
+Versioned macOS, Linux, and Windows x86-64 archives are also available from the
+[GitHub release](https://github.com/SerenitySoftware/deliveryboy/releases)
+(current release `v0.4.2`). Delivery Boy builds and tests the macOS and Linux
+archives on the release operator's machine, cross-builds the Windows x86-64 zip
+locally in Docker with MinGW (unsigned and untested on Windows), and uploads all
+archives after pushing the release tag. Each release includes SHA-256 checksums.
+
+The `deliver` CLI and this site collect no telemetry or usage data; the CLI only connects to the targets, tools, and optional Slack webhook you configure in `.deliver.yml`.
 
 The planned Homebrew command for macOS and Linux is **not yet available**:
 
@@ -37,10 +41,11 @@ running it.
 
 ### Windows x86-64
 
-The next release adds `deliveryboy-<version>-x86_64-pc-windows-gnu.zip`, built
-locally in Docker with MinGW. Download the zip and `SHA256SUMS` from the
+Starting with `v0.4.1` (current release `v0.4.2`), each GitHub release ships
+`deliveryboy-<version>-x86_64-pc-windows-gnu.zip`, cross-built locally in Docker
+with MinGW. Download the zip and `SHA256SUMS` from the
 [GitHub release](https://github.com/SerenitySoftware/deliveryboy/releases), then
-run this in PowerShell with that release's version:
+run this in PowerShell with that release's version (for example, `0.4.2`):
 
 ```powershell
 $archive = 'deliveryboy-<version>-x86_64-pc-windows-gnu.zip'
