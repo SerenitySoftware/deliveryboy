@@ -70,6 +70,12 @@ example, from Git for Windows), plus the tools your release calls. Native
 Windows deployment support remains incomplete. These archives are unsigned;
 checksums detect damaged downloads but do not prove who built them.
 
+## Use it in GitHub Actions
+
+This repository is also a GitHub Action that runs `deliver` in a workflow. See
+[docs/github-action.md](docs/github-action.md) and
+[examples/action/workflow.yml](examples/action/workflow.yml).
+
 ## Start a release
 
 From the repository you want to ship:

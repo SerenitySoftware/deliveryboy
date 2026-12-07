@@ -11,6 +11,7 @@ readme = "README.md"
 keywords = ["deployment", "release", "cli", "devops", "ssh"]
 categories = ["command-line-utilities", "development-tools"]
 include = [
+    "/action.yml",
     "/src/**",
     "/tests/**",
     "/Cargo.toml",
