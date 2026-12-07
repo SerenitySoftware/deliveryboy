@@ -23,6 +23,46 @@ It replaces `defaults.target` for this run, so every service without its own `ta
 
 `deliver --version` prints the CLI version. `deliver --help` and `deliver COMMAND --help` show the installed command surface.
 
+## `deliver exec`
+
+Run a program on one service's live target using the config's SSH user, key,
+port and host checks:
+
+```bash
+deliver exec --target production web -- ls -la
+deliver exec app --container api -- python manage.py migrate
+deliver exec app --container api -it -- python manage.py shell
+```
+
+Put all program arguments after `--`. Each argument stays literal; use
+`sh -c 'first && second'` when you want shell syntax. Normal runs close stdin,
+scrub stdout and stderr through the existing secrets scrubber, and return 0 on
+success, 1 on a command or connection failure, or 2 for config or usage errors.
+
+For `files` and `hugo`, exec changes into the current release directory. Plain
+file copies have no release directory and cannot use exec. Values in `config.env`
+reach the command, with version placeholders taken from the live deploy record.
+Target `sudo` applies to the command and its history writes.
+
+For `docker-compose`, exec uses the deployed Compose directory, files and project
+name. The command inherits the running container's rendered environment; exec
+does not upload today's local environment or restart containers. It selects the
+running Compose service with the same name as the Delivery Boy service, or the
+only running service. With several choices, pass `--container NAME`.
+
+`-it` requires a terminal and prints a warning: **raw terminal input and output
+bypass the secrets scrubber**. Only use it when you accept that console bytes can
+show secrets. Both flags must appear together.
+
+Each attempt appends a start and exit record to `.deliver/exec-history.tsv`,
+beside the service's deploy history (outside the served release). Records include
+UTC time, a run ID, the local operator, SSH user, service, command arguments and
+console mode. Known secrets are scrubbed before recording. An unwritable history
+stops the command; a start without an exit means its outcome is unknown. Exec
+records do not change the deploy rows shown by `deliver history` or `status`.
+Commands can change live data, so choose them with the same care as a manual
+console command. Exec accepts one service on one host; fleet exec is unavailable.
+
 ## `deliver completions`
 
 Print a completion script to stdout for `bash`, `zsh`, or `fish`. The command
@@ -142,6 +182,32 @@ A service with a [`soak:`](../configuration/#soak) window keeps `deploy` attache
 
 Before the first step that changes anything, `deploy` takes an advisory lock on each target and refuses if another run holds it (exit code `2`, nothing built or shipped). `--force` takes the lock anyway. A dry run takes no lock. See [Safety](../safety/).
 
+## `deliver maintenance on|off`
+
+```sh
+deliver maintenance on --service ingress
+deliver maintenance off --service ingress
+```
+
+Select managed nginx services with `--service` (repeat it for several), or omit it
+to select every nginx service with `config.maintenance`. `--target` follows the
+usual target rules. The command takes the same target lock as a release, so it
+refuses to change the switch during a running deploy.
+
+`on` prepares the installed vhost, validates and reloads nginx, then covers all
+requests except the configured health path. Visitors receive HTTP 503, a
+`Retry-After` header in seconds, and a plain “Back shortly” page. You can supply
+one HTML file in the nginx service's settings. The vhost must already exist; on
+a new target, deploy nginx before a release that asks for maintenance.
+
+`off` removes the switch without a reload or an app restart. It works even if
+the optional local HTML file has gone. A failed release keeps maintenance on;
+check the app and run the printed `deliver maintenance off` command when it is
+ready for visitors. A separate `deliver verify` never changes maintenance.
+
+Status also includes the covering nginx service when an app names it with
+`maintenance`, even if that nginx service is disabled for normal deploys.
+
 ## `deliver status`
 
 Read back what is live on the target right now: the release the live symlink points at, when it was deployed and from which commit, how many releases are retained, the newest Compose backup and how many there are, and how many deploys are on record. Nothing is modified — it is one read per target.
@@ -153,7 +219,7 @@ deliver status --service web --json
 
 Services deployed with `files` or `hugo` answer from the release symlink; `docker-compose` services have no symlink, so they answer from the newest recorded deploy and also run `docker compose ps --all --format json` (and `docker inspect` for restart counts) over the same connection to report live container state (running, healthy, uptime, restarting, exited, or nothing running). For images owned by the deployer (configured via `image`/`images`, or the app's default image name), any container whose non-`latest` tag differs from the recorded deploy id, release, or commit SHA is flagged as drift; unrelated sidecar images (such as `postgres` or `redis`) and `:latest` tags are not flagged. An unreachable Docker daemon is reported on its own line rather than as "nothing running". `--json` includes `docker_reachable` for Compose services, plus a `containers` array when the daemon answered (omitted when the query failed or the project directory does not exist yet). A target that cannot be read is reported as such and exits `1`, so a failed read never looks like "nothing is deployed".
 
-Managed `nginx-vhost` services show whether each conf is installed and its `sites-enabled` link points to it, whether `nginx -t` passes, and the whole days remaining for each declared Let's Encrypt certificate. Expired, missing and unreadable certificates are named explicitly. These checks share the existing connection per target; they do not install, reload or renew anything. `--json` includes an `ingress` array with these results. Script-managed nginx services cannot declare their installed paths and are not probed.
+Managed `nginx-vhost` services show maintenance as `ON`, `off`, or `unknown`, whether each conf is installed and its `sites-enabled` link points to it, whether `nginx -t` passes, and the whole days remaining for each declared Let's Encrypt certificate. Expired, missing and unreadable certificates are named explicitly. These checks share the existing connection per target; they do not install, reload or renew anything. `--json` includes an `ingress` array with these results, including `maintenance` as true, false, or null. Script-managed nginx services cannot declare their installed paths and are not probed.
 
 ## `deliver history`
 

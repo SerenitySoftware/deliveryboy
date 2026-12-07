@@ -11,7 +11,7 @@
 //! any route stops here rather than at each caller's discretion.
 
 use crate::secrets::redact::scrub;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Once per process, not once per call: a `fleet` run drives the same per-repo
 /// commands in a loop, and repeating the version line between repos would push
@@ -50,7 +50,17 @@ pub fn note(msg: impl AsRef<str>) {
     eprintln!("  {}", scrub(msg.as_ref()));
 }
 
-/// Wall-clock for the whole run, reported at the end.
+/// Format a wall-clock duration the same way across steps and run summaries.
+pub fn format_duration(duration: Duration) -> String {
+    let secs = duration.as_secs_f64();
+    if secs < 60.0 {
+        format!("{secs:.1}s")
+    } else {
+        format!("{}m{:02}s", (secs / 60.0) as u64, (secs % 60.0) as u64)
+    }
+}
+
+/// Wall-clock for a step or the whole run.
 pub struct Timer(Instant);
 
 impl Timer {
@@ -58,12 +68,11 @@ impl Timer {
         Self(Instant::now())
     }
 
+    pub fn elapsed_duration(&self) -> Duration {
+        self.0.elapsed()
+    }
+
     pub fn elapsed(&self) -> String {
-        let secs = self.0.elapsed().as_secs_f64();
-        if secs < 60.0 {
-            format!("{secs:.1}s")
-        } else {
-            format!("{}m{:02}s", (secs / 60.0) as u64, (secs % 60.0) as u64)
-        }
+        format_duration(self.elapsed_duration())
     }
 }

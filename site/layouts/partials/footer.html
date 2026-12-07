@@ -1,6 +1,15 @@
 <footer class="site-footer">
     <div class="shell footer-inner">
-        <div><a class="brand" href="/"><span aria-hidden="true">🛵</span> Delivery Boy</a><p>Checked, reversible releases.</p></div>
-        <div class="footer-links"><a href="/docs/">Docs</a>{{ with .Site.Params.github }}<a href="{{ . }}">GitHub</a>{{ end }}<a href="https://serenity.software/launchpad/">Serenity Software</a></div>
+        <div>
+            <a class="brand" href="/"><span aria-hidden="true">🛵</span> Delivery Boy</a>
+            <p>Checked, reversible releases.</p>
+            {{ with .Site.Params.github }}<p class="footer-note">Report security issues privately via <a href="{{ . }}/security">GitHub Security</a> (do not open a public issue).</p>{{ end }}
+        </div>
+        <div class="footer-links">
+            <a href="/docs/">Docs</a>
+            {{ with .Site.Params.github }}<a href="{{ . }}">GitHub</a><a href="{{ . }}/issues">Support</a>{{ end }}
+            <a href="https://serenity.software/privacy">Privacy</a>
+            <a href="https://serenity.software/launchpad/">Serenity Software</a>
+        </div>
     </div>
 </footer>

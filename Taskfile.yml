@@ -1,10 +1,29 @@
 version: '3'
 
 tasks:
+  test:maintenance:
+    desc: Check maintenance commands and real nginx locally in a disposable container
+    cmds:
+      - task build
+      - python3 scripts/test-maintenance.py
+  test:exec:
+    desc: Test live exec with local releases and fake transports
+    cmds: ['cargo test --locked --test live_exec']
+  fmt:write:
+    desc: Format Rust source
+    cmds: ['cargo fmt --all']
   release:test:checks-and-builds:
     desc: Test concurrent release checks and publication order without publishing
     cmds:
       - PYTHONDONTWRITEBYTECODE=1 python3 scripts/release/test-checks-and-builds.py
+  release:test:build-local:
+    desc: Test concurrent local release builds without building or publishing
+    cmds:
+      - PYTHONDONTWRITEBYTECODE=1 python3 scripts/release/test-build-local.py
+  release:test:publish-and-verify:
+    desc: Test publish-crate.sh and verify.sh with stand-ins without publishing
+    cmds:
+      - PYTHONDONTWRITEBYTECODE=1 python3 scripts/release/test-publish-and-verify.py
   release:package:check:
     desc: Check crate packaging without publishing
     cmds: ['cargo publish --dry-run --locked']

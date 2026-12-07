@@ -10,8 +10,10 @@ mod detect;
 mod exec;
 mod fleet;
 mod interrupt;
+mod live_exec;
 mod lock;
 mod logs;
+mod maintenance;
 mod notifications;
 mod plan;
 mod preflight;
@@ -111,6 +113,23 @@ enum FleetAction {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Run a command in one service's live release
+    Exec {
+        #[arg(add = ArgValueCompleter::new(completions::services))]
+        service: String,
+        /// Compose container service (required when the project is ambiguous)
+        #[arg(long)]
+        container: Option<String>,
+        /// Attach stdin; requires -t (raw bytes bypass the secrets scrubber)
+        #[arg(short = 'i', long, requires = "tty")]
+        interactive: bool,
+        /// Allocate a terminal; requires -i (raw bytes bypass the secrets scrubber)
+        #[arg(short = 't', long, requires = "interactive")]
+        tty: bool,
+        /// Program and arguments; use sh -c '...' for shell syntax
+        #[arg(last = true, required = true, num_args = 1..)]
+        command: Vec<String>,
+    },
     /// Print a shell completion script (source it in your shell startup file)
     Completions {
         #[arg(value_enum)]
@@ -182,6 +201,14 @@ enum Commands {
     /// Run only the verify checks
     Verify {
         #[arg(long, add = ArgValueCompleter::new(completions::services))]
+        service: Vec<String>,
+    },
+    /// Cover visitors during planned maintenance (managed nginx services)
+    Maintenance {
+        #[arg(value_enum)]
+        action: maintenance::Action,
+        /// Select nginx services (default: all configured nginx services)
+        #[arg(long)]
         service: Vec<String>,
     },
     /// Show what is live on the target right now
@@ -287,6 +314,23 @@ fn run(cli: &Cli) -> Result<i32> {
         target: cli.target.as_deref(),
     };
     match &cli.command {
+        Commands::Exec {
+            service,
+            container,
+            interactive,
+            command,
+            ..
+        } => {
+            let (config, path) = load_announced(args)?;
+            live_exec::run(
+                &config,
+                &repo_root(&path),
+                service,
+                container.as_deref(),
+                *interactive,
+                command,
+            )
+        }
         Commands::Completions { shell } => {
             completions::generate(*shell, &mut std::io::stdout().lock())?;
             Ok(0)
@@ -345,6 +389,7 @@ fn run(cli: &Cli) -> Result<i32> {
             args, service, false, true, true, None, None, false, true, false,
         ),
         Commands::Status { service, json } => cmd_readback(args, service, Readback::Status, *json),
+        Commands::Maintenance { action, service } => cmd_maintenance(args, service, *action),
         Commands::History {
             service,
             limit,
@@ -1704,6 +1749,21 @@ fn version_announced_explicit(config: &config::Config, sha: &str) -> version::De
 }
 
 fn deploy_outcome_json(v: &version::DeployVersion, outcome: &exec::Outcome) -> serde_json::Value {
+    let steps: Vec<serde_json::Value> = outcome
+        .steps
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "service": secrets::redact::scrub(&s.service),
+                "step": secrets::redact::scrub(&s.step),
+                "kind": secrets::redact::scrub(&s.kind),
+                "ok": s.ok,
+                "duration_ms": s.duration_ms,
+                "elapsed": s.elapsed,
+                "detail": s.detail.as_deref().map(secrets::redact::scrub),
+            })
+        })
+        .collect();
     let rollback_steps: Vec<serde_json::Value> = outcome
         .rollback_steps
         .iter()
@@ -1733,6 +1793,7 @@ fn deploy_outcome_json(v: &version::DeployVersion, outcome: &exec::Outcome) -> s
         "abandoned": outcome.abandoned,
         "rolled_back": outcome.rolled_back,
         "rollback_failed": outcome.rollback_failed,
+        "steps": steps,
         "rollback_steps": rollback_steps,
     })
 }
@@ -1962,13 +2023,32 @@ fn cmd_deploy(
     if !verify_only && !dry_run {
         notifications::send(&config, &root, &v, "started", None);
     }
+    let mut cover = maintenance::Cover {
+        config_path: path.clone(),
+        sites: if verify_only {
+            Vec::new()
+        } else {
+            maintenance::automatic(&config, only)?
+        },
+        armed: false,
+    };
+    for site in &cover.sites {
+        ui::detail(format!(
+            "maintenance on: {} on {} (before release steps)",
+            site.service, site.host
+        ));
+        if !dry_run {
+            cover.armed = true;
+            maintenance::toggle(site, &build_root, &path, maintenance::Action::On)?;
+        }
+    }
     let (release_plan, after_tag_plan): (Vec<_>, Vec<_>) =
         plan.into_iter().partition(|service| !service.after_tag);
     let non_interactive = assume_yes || json;
     let mut json_sink = exec::NdjsonSink::new(std::io::stdout());
     let mut noop_sink = exec::NoopSink;
     let sink: &mut dyn exec::EventSink = if json { &mut json_sink } else { &mut noop_sink };
-    let outcome = exec::execute_with_options(
+    let mut outcome = exec::execute_with_options(
         &release_plan,
         &config.targets,
         dry_run,
@@ -2021,6 +2101,7 @@ fn cmd_deploy(
                         failed_step: Some("release tag".to_string()),
                         interrupted: false,
                         abandoned: false,
+                        steps: outcome.steps.clone(),
                         rollback_steps: Vec::new(),
                     };
                     json_sink.emit(&deploy_outcome_json(&v, &tag_fail));
@@ -2032,7 +2113,7 @@ fn cmd_deploy(
             } else {
                 "After tag"
             });
-            let finalized = exec::execute_with_options(
+            let mut finalized = exec::execute_with_options(
                 &after_tag_plan,
                 &config.targets,
                 dry_run,
@@ -2041,7 +2122,10 @@ fn cmd_deploy(
                 json,
                 sink,
             )?;
+            let mut combined_steps = std::mem::take(&mut outcome.steps);
+            combined_steps.append(&mut finalized.steps);
             if !finalized.ok {
+                finalized.steps = combined_steps;
                 ui::phase("Failed");
                 ui::note(if finalized.interrupted {
                     "the release tag exists, but the after-tag steps were interrupted (Ctrl-C)."
@@ -2063,8 +2147,19 @@ fn cmd_deploy(
                 }
                 return Ok(1);
             }
+            outcome.steps = combined_steps;
         }
 
+        for site in &cover.sites {
+            if !dry_run {
+                maintenance::toggle(site, &root, &path, maintenance::Action::Off)?;
+            }
+            ui::detail(format!(
+                "maintenance off: {} (release checks passed)",
+                site.service
+            ));
+        }
+        cover.armed = false;
         ui::phase("Done");
         ui::ok(format!(
             "{} in {}",
@@ -2150,6 +2245,53 @@ fn cmd_readback(
     cmd_readback_with_summary(explicit, only, what, json, &mut None)
 }
 
+fn cmd_maintenance(
+    explicit: ConfigArgs<'_>,
+    only: &[String],
+    action: maintenance::Action,
+) -> Result<i32> {
+    let (config, path) = load_announced(explicit)?;
+    let root = repo_root(&path);
+    let names = if only.is_empty() {
+        maintenance::configured(&config)
+    } else {
+        only.to_vec()
+    };
+    let sites = maintenance::sites(&config, &names)?;
+    anyhow::ensure!(
+        !sites.is_empty(),
+        "no nginx services configure maintenance.health_path"
+    );
+    let v = version::resolve(&root, None);
+    let plan: Vec<_> = sites
+        .iter()
+        .map(|site| plan::ServicePlan {
+            service: site.service.clone(),
+            target: site.target_name.clone(),
+            host: site.host.clone(),
+            steps: Vec::new(),
+            after_tag: false,
+            soak: None,
+        })
+        .collect();
+    let _held = match lock::acquire(
+        &plan,
+        &config.targets,
+        &lock::Identity::new(&plan, &v),
+        false,
+    ) {
+        lock::Taken::Held(guard) => guard,
+        lock::Taken::Busy(_) => anyhow::bail!(
+            "a release holds the target lock; wait for it before changing maintenance"
+        ),
+        lock::Taken::Failed(_) => anyhow::bail!("could not lock the maintenance target"),
+    };
+    for site in sites {
+        maintenance::toggle(&site, &root, &path, action)?;
+    }
+    Ok(0)
+}
+
 fn cmd_readback_with_summary(
     explicit: ConfigArgs<'_>,
     only: &[String],
@@ -2169,7 +2311,15 @@ fn cmd_readback_with_summary(
             .as_ref()
             .and_then(|r| r.version_from.as_deref()),
     );
-    let plan = plan::build(&config, only, &root, &v)?;
+    // Include the covering ingress even when it is disabled for ordinary
+    // releases, so a selected app cannot hide its target's maintenance state.
+    let mut readback_services = plan::selected(&config, only)?;
+    for site in maintenance::automatic(&config, only)? {
+        if !readback_services.contains(&site.service) {
+            readback_services.push(site.service);
+        }
+    }
+    let plan = plan::build(&config, &readback_services, &root, &v)?;
     let requests = readback::collect(&plan);
     if requests.is_empty() {
         ui::phase("Nothing to read back");

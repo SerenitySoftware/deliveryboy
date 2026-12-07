@@ -1,6 +1,14 @@
 #!/bin/sh
 set -eu
 
+if [ -z "${CARGO_TARGET_DIR:-}" ]; then
+  case "$(uname -s)" in
+    Darwin) CARGO_TARGET_DIR="$HOME/Library/Caches/deliveryboy-release-target" ;;
+    *) CARGO_TARGET_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/deliveryboy-release-target" ;;
+  esac
+fi
+export CARGO_TARGET_DIR
+
 version=${1:?usage: build-local.sh VERSION WORK_DIR}
 work=${2:?usage: build-local.sh VERSION WORK_DIR}
 mkdir -p "$work"
@@ -33,13 +41,74 @@ rustup target add --toolchain "$release_toolchain" aarch64-apple-darwin x86_64-a
 release_cargo=$(rustup which --toolchain "$release_toolchain" cargo)
 release_rustc=$(rustup which --toolchain "$release_toolchain" rustc)
 
-echo "building macOS Apple Silicon"
-RUSTC="$release_rustc" "$release_cargo" build --release --locked --target aarch64-apple-darwin
-target/aarch64-apple-darwin/release/deliver --version
+logs="$work/logs"
+mkdir -p "$logs"
 
-echo "building macOS Intel"
-RUSTC="$release_rustc" "$release_cargo" build --release --locked --target x86_64-apple-darwin
-arch -x86_64 target/x86_64-apple-darwin/release/deliver --version
+(
+  echo "building macOS Apple Silicon"
+  RUSTC="$release_rustc" "$release_cargo" build --release --locked --target aarch64-apple-darwin
+) >"$logs/aarch64-apple-darwin.log" 2>&1 &
+mac_arm64_pid=$!
+
+(
+  echo "building macOS Intel"
+  RUSTC="$release_rustc" "$release_cargo" build --release --locked --target x86_64-apple-darwin
+) >"$logs/x86_64-apple-darwin.log" 2>&1 &
+mac_x86_64_pid=$!
+
+(
+  echo "building aarch64-unknown-linux-gnu in local Docker"
+  docker buildx build \
+    --platform "linux/arm64" \
+    --file scripts/release/Dockerfile \
+    --progress plain \
+    --output "type=local,dest=$work/docker-aarch64-unknown-linux-gnu" \
+    .
+) >"$logs/aarch64-unknown-linux-gnu.log" 2>&1 &
+linux_arm64_pid=$!
+
+(
+  echo "building x86_64-unknown-linux-gnu in local Docker"
+  docker buildx build \
+    --platform "linux/arm64" \
+    --file scripts/release/Dockerfile.linux-x86_64 \
+    --progress plain \
+    --output "type=local,dest=$work/docker-x86_64-unknown-linux-gnu" \
+    .
+) >"$logs/x86_64-unknown-linux-gnu.log" 2>&1 &
+linux_x86_64_pid=$!
+
+(
+  echo "building x86_64-pc-windows-gnu in local Docker"
+  docker buildx build \
+    --file scripts/release/Dockerfile.windows \
+    --progress plain \
+    --output "type=local,dest=$work/docker-x86_64-pc-windows-gnu" \
+    .
+) >"$logs/x86_64-pc-windows-gnu.log" 2>&1 &
+windows_x86_64_pid=$!
+
+# A failed build must not skip waiting for the other builds or printing their logs.
+status=0
+wait "$mac_arm64_pid" || status=1
+wait "$mac_x86_64_pid" || status=1
+wait "$linux_arm64_pid" || status=1
+wait "$linux_x86_64_pid" || status=1
+wait "$windows_x86_64_pid" || status=1
+
+cat \
+  "$logs/aarch64-apple-darwin.log" \
+  "$logs/x86_64-apple-darwin.log" \
+  "$logs/aarch64-unknown-linux-gnu.log" \
+  "$logs/x86_64-unknown-linux-gnu.log" \
+  "$logs/x86_64-pc-windows-gnu.log"
+
+if [ "$status" -ne 0 ]; then
+  exit "$status"
+fi
+
+"$CARGO_TARGET_DIR/aarch64-apple-darwin/release/deliver" --version
+arch -x86_64 "$CARGO_TARGET_DIR/x86_64-apple-darwin/release/deliver" --version
 
 for spec in \
   "linux/arm64:aarch64-unknown-linux-gnu" \
@@ -48,13 +117,6 @@ do
   platform=${spec%%:*}
   target=${spec#*:}
   output="$work/docker-$target"
-  echo "building $target in local Docker"
-  docker buildx build \
-    --platform "$platform" \
-    --file scripts/release/Dockerfile \
-    --progress plain \
-    --output "type=local,dest=$output" \
-    .
   test -x "$output/deliver"
   docker run --rm --platform "$platform" \
     --mount "type=bind,source=$output/deliver,target=/deliver,readonly" \
@@ -62,12 +124,6 @@ do
     /deliver --version
 done
 
-echo "building x86_64-pc-windows-gnu in local Docker"
-docker buildx build \
-  --file scripts/release/Dockerfile.windows \
-  --progress plain \
-  --output "type=local,dest=$work/docker-x86_64-pc-windows-gnu" \
-  .
 test -s "$work/docker-x86_64-pc-windows-gnu/deliver.exe"
 
 package_archive() {
@@ -81,8 +137,8 @@ package_archive() {
   tar -C "$stage" -czf "$dist/$name.tar.gz" "$name"
 }
 
-package_archive aarch64-apple-darwin target/aarch64-apple-darwin/release/deliver
-package_archive x86_64-apple-darwin target/x86_64-apple-darwin/release/deliver
+package_archive aarch64-apple-darwin "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/deliver"
+package_archive x86_64-apple-darwin "$CARGO_TARGET_DIR/x86_64-apple-darwin/release/deliver"
 package_archive aarch64-unknown-linux-gnu "$work/docker-aarch64-unknown-linux-gnu/deliver"
 package_archive x86_64-unknown-linux-gnu "$work/docker-x86_64-unknown-linux-gnu/deliver"
 

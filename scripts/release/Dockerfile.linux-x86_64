@@ -1,0 +1,16 @@
+FROM rust:1.94.0-bookworm@sha256:365468470075493dc4583f47387001854321c5a8583ea9604b297e67f01c5a4f AS build
+
+RUN apt-get update && apt-get install -y --no-install-recommends gcc-x86-64-linux-gnu libc6-dev-amd64-cross && rm -rf /var/lib/apt/lists/*
+RUN rustup target add x86_64-unknown-linux-gnu
+ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc
+ENV CARGO_TARGET_DIR=/cache/target
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+RUN --mount=type=cache,id=deliveryboy-cargo-registry-x86_64-unknown-linux-gnu,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=deliveryboy-target-x86_64-unknown-linux-gnu,target=/cache/target \
+    cargo build --release --locked --target x86_64-unknown-linux-gnu && \
+    cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/deliver" /deliver
+
+FROM scratch
+COPY --from=build /deliver /deliver

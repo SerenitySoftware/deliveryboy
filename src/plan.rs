@@ -179,6 +179,7 @@ pub fn compile_from(
     secrets_root: &std::path::Path,
     version: &crate::version::DeployVersion,
 ) -> Result<Compilation> {
+    crate::maintenance::automatic(config, only)?;
     let resolver = std::rc::Rc::new(crate::secrets::resolver(config, secrets_root)?);
     // Learn this run's secret values before any of them can reach stdout.
     crate::secrets::prime_redaction(&resolver);

@@ -74,6 +74,7 @@ pub fn stream(target: &Target, host: &str, script: &str) -> std::io::Result<bool
         command
     };
     let mut child = command
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;

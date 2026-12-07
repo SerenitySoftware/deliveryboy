@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security vulnerability report
+    url: https://github.com/SerenitySoftware/deliveryboy/security
+    about: Report a security issue privately instead of opening a public issue.
+  - name: Delivery Boy documentation
+    url: https://deliveryboy.app/docs/
+    about: Read the getting-started, configuration, and command guides.

@@ -142,7 +142,10 @@ case "$1" in
       config)
         case "$2" in
           --services) printf 'web\nworker\n' ;;
-          --images) printf 'myapp-web:latest\nmyapp-worker:latest\n' ;;
+          --images)
+            if [ -n "$3" ]; then echo "myapp-$3:latest";
+            else printf 'myapp-web:latest\nmyapp-worker:latest\n'; fi ;;
+          *) printf 'services:\n  web:\n    image: myapp-web:latest\n  worker:\n    image: myapp-worker:latest\n' ;;
         esac
         ;;
       ps)
@@ -178,6 +181,218 @@ case "$1" in
   tag) ;;
 esac
 "#;
+
+// Unlike the log-only fixture, this tracks tags and container image IDs. Compose
+// starts the images its config selects, so retagging a historical name cannot
+// make a rollback pass when the active config uses another name.
+const STATEFUL_DOCKER: &str = r#"
+case "$1" in
+  compose)
+    shift
+    override=''
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        -p) shift 2 ;;
+        -f) case "$2" in *.override.yml) override="$2" ;; esac; shift 2 ;;
+        *) break ;;
+      esac
+    done
+    case "$1" in
+      version) echo 'Docker Compose version v2.29.0' ;;
+      config)
+        case "$2" in
+          --services) printf 'web\nworker\n' ;;
+          --images) echo "myapp-$3:latest" ;;
+          *) printf 'services:\n  web:\n    image: myapp-web:latest\n  worker:\n    image: myapp-worker:latest\n' ;;
+        esac ;;
+      ps) [ ! -f "$STATE_DIR/$3.image" ] || echo "cid-$3" ;;
+      up)
+        if [ -z "$override" ]; then
+          for svc in web worker; do
+            echo "sha256:new$svc" > "$STATE_DIR/myapp-$svc:latest"
+            echo "sha256:new$svc" > "$STATE_DIR/$svc.image"
+          done
+        else
+          for svc in web worker; do
+            # Read the image from this service's override entry.
+            selected=$(awk -v service="\"$svc\":" '$1==service {getline; gsub(/"/, "", $2); print $2}' "$override")
+            [ -n "$selected" ]
+            if [ "$IGNORE_OVERRIDE_SERVICE" = "$svc" ]; then selected="myapp-$svc:latest"; fi
+            case "$selected" in
+              sha256:*) echo "$selected" > "$STATE_DIR/$svc.image" ;;
+              *) cat "$STATE_DIR/$selected" > "$STATE_DIR/$svc.image" ;;
+            esac
+          done
+        fi ;;
+      down) rm -f "$STATE_DIR/web.image" "$STATE_DIR/worker.image" ;;
+    esac ;;
+  inspect)
+    svc="${4#cid-}"
+    case "$3" in
+      '{{.Image}}') cat "$STATE_DIR/$svc.image" ;;
+      '{{.Config.Image}}') echo "myapp-$svc:v1" ;;
+    esac ;;
+  image)
+    if [ "$2" = inspect ]; then
+      if [ "$3" = --format ]; then ref="$5"; else ref="$3"; fi
+      case "$ref" in
+        sha256:*) id="$ref" ;;
+        *) [ -f "$STATE_DIR/$ref" ] || exit 1; id=$(cat "$STATE_DIR/$ref") ;;
+      esac
+      [ "$3" != --format ] || echo "$id"
+    fi ;;
+  tag)
+    case "$2" in
+      sha256:*) id="$2" ;;
+      *) id=$(cat "$STATE_DIR/$2") ;;
+    esac
+    echo "$id" > "$STATE_DIR/$3" ;;
+esac
+"#;
+
+fn check_saved_images(name: &str, missing_worker: bool, ignore_override: bool) {
+    let tmp = TempDir::new(name);
+    let checkout = tmp.path().join("checkout");
+    let state = tmp.path().join("state");
+    std::fs::create_dir_all(&checkout).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    for svc in ["web", "worker"] {
+        if svc != "worker" || !missing_worker {
+            std::fs::write(
+                state.join(format!("{svc}.image")),
+                format!("sha256:old{svc}\n"),
+            )
+            .unwrap();
+            std::fs::write(
+                state.join(format!("myapp-{svc}:v1")),
+                format!("sha256:old{svc}\n"),
+            )
+            .unwrap();
+        }
+    }
+    let bin = tmp.path().join("bin");
+    let log = tmp.path().join("docker.log");
+    write_fake_docker(&bin, &log, STATEFUL_DOCKER);
+    let server = HttpFixture::start(503, 1);
+    let cfg = tmp.path().join("deliver.yml");
+    std::fs::write(&cfg, format!(
+        "version: 1\napp: myapp\ndefaults: {{target: box}}\ntargets:\n  box:\n    method: local\n    dir: {}\n    sudo: false\nservices:\n  app:\n    deployer: docker-compose\n    config:\n      mode: remote_checkout\n      project: myapp\n      health:\n        url: {}\n        retries: 1\n        interval: 0\n",
+        checkout.display(), server.url
+    )).unwrap();
+    let out = run_deliver(
+        &cfg,
+        &bin,
+        &[
+            "deploy",
+            "--yes",
+            "--json",
+            "--no-soak",
+            "--sha",
+            "1234567890abcdef1234567890abcdef12345678",
+        ],
+        &[
+            ("STATE_DIR", state.to_str().unwrap()),
+            (
+                "IGNORE_OVERRIDE_SERVICE",
+                if ignore_override { "worker" } else { "" },
+            ),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let events = parse_ndjson(&out.stdout);
+    let outcome = events.last().unwrap();
+    let docker_log = std::fs::read_to_string(&log).unwrap();
+    let failed = missing_worker || ignore_override;
+    assert_eq!(outcome["rolled_back"], usize::from(!failed), "{outcome}");
+    assert_eq!(outcome["rollback_failed"], usize::from(failed), "{outcome}");
+    if failed {
+        assert!(outcome["rollback_steps"][0]["restored_services"]
+            .as_object()
+            .unwrap()
+            .is_empty());
+    }
+    let mut actual = serde_json::Map::new();
+    for svc in ["web", "worker"] {
+        let image = std::fs::read_to_string(state.join(format!("{svc}.image"))).unwrap();
+        let expected = if missing_worker || (ignore_override && svc == "worker") {
+            "new"
+        } else {
+            "old"
+        };
+        assert_eq!(
+            image.trim(),
+            format!("sha256:{expected}{svc}"),
+            "{docker_log}"
+        );
+        actual.insert(svc.to_string(), Value::String(image.trim().to_string()));
+    }
+    let manifest = std::fs::read_dir(checkout.join(".deliver/rollback"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "tsv"))
+        .unwrap();
+    let manifest_text = std::fs::read_to_string(&manifest).unwrap();
+    assert_eq!(manifest_text.lines().count(), 2, "{manifest_text}");
+    if missing_worker {
+        assert!(
+            manifest_text.contains("worker\tabsent\t-\t-"),
+            "{manifest_text}"
+        );
+        assert!(!docker_log.contains("up -d --no-build"), "{docker_log}");
+        assert!(outcome["rollback_steps"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("worker"));
+    } else if ignore_override {
+        assert!(outcome["rollback_steps"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("rollback image mismatch for worker"));
+        assert!(!docker_log.contains("tag myapp-web:deliver-rollback myapp-web:v1"));
+    } else {
+        assert!(docker_log.contains(".compose.yml -f "), "{docker_log}");
+        assert!(
+            docker_log.contains(".override.yml up -d --no-build --remove-orphans --pull never"),
+            "{docker_log}"
+        );
+        for svc in ["web", "worker"] {
+            assert_eq!(
+                outcome["rollback_steps"][0]["restored_services"][svc],
+                format!("myapp-{svc}:deliver-rollback")
+            );
+        }
+    }
+    // Optional proof capture uses only disposable fixture data and survives the
+    // temp directory cleanup. It does not change the fixture's assertions.
+    if let Some(dir) = std::env::var_os("DELIVER_ROLLBACK_PROOF_DIR") {
+        let dir = PathBuf::from(dir).join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("stdout.ndjson"), &out.stdout).unwrap();
+        std::fs::write(dir.join("stderr.txt"), &out.stderr).unwrap();
+        std::fs::write(dir.join("docker.txt"), &docker_log).unwrap();
+        std::fs::write(dir.join("manifest.tsv"), manifest_text).unwrap();
+        std::fs::write(
+            dir.join("container-images.json"),
+            serde_json::to_string_pretty(&actual).unwrap(),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn remote_checkout_absent_prior_service_refuses_rollback_for_the_whole_project() {
+    check_saved_images("missing-prior-service", true, false);
+}
+
+#[test]
+fn remote_checkout_changed_image_reference_restarts_every_saved_image_id() {
+    check_saved_images("changed-image-tag", false, false);
+}
+
+#[test]
+fn remote_checkout_wrong_restarted_image_reports_rollback_failure() {
+    check_saved_images("wrong-restarted-image", false, true);
+}
 
 #[test]
 fn remote_checkout_failed_health_rolls_back_all_services_and_emits_ndjson() {
@@ -282,14 +497,17 @@ services:
         docker_log.contains("up -d --build --remove-orphans"),
         "{docker_log}"
     );
-    assert!(
-        docker_log.contains("tag myapp-web:deliver-rollback myapp-web:latest"),
-        "{docker_log}"
-    );
-    assert!(
-        docker_log.contains("tag myapp-worker:deliver-rollback myapp-worker:latest"),
-        "{docker_log}"
-    );
+    assert!(!docker_log.contains("tag myapp-web:deliver-rollback myapp-web:latest"));
+    let snapshots = target_dir.join(".deliver/rollback");
+    let override_file = std::fs::read_dir(snapshots)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.to_string_lossy().ends_with(".override.yml"))
+        .unwrap();
+    let saved: Value =
+        serde_yaml::from_str(&std::fs::read_to_string(override_file).unwrap()).unwrap();
+    assert_eq!(saved["services"]["web"]["image"], "sha256:oldweb");
+    assert_eq!(saved["services"]["worker"]["image"], "sha256:oldworker");
     assert!(
         docker_log.contains("up -d --no-build --remove-orphans"),
         "{docker_log}"

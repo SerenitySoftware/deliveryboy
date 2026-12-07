@@ -379,6 +379,29 @@ fn resolve_vhosts(cfg: &Value) -> Result<Vec<VhostSpec>> {
     }
 }
 
+pub(crate) fn maintenance_confs(cfg: &Value) -> Result<Vec<String>> {
+    resolve_vhosts(cfg)?
+        .iter()
+        .map(|spec| {
+            if spec.site_name.is_empty()
+                || !spec
+                    .site_name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+                || spec.site_name == "."
+                || spec.site_name == ".."
+            {
+                bail!("maintenance requires a plain nginx site_name");
+            }
+            Ok(format!(
+                "{}/sites-available/{}",
+                nginx_dir(),
+                spec.site_name
+            ))
+        })
+        .collect()
+}
+
 /// What certs a vhost needs, honoring per-vhost overrides.
 ///
 /// `rendered` is what this deploy will actually install, when a `render:` block
@@ -608,7 +631,7 @@ fn certbot_ensure_step(cert: &CertNeed, cfg: &Value, ctx: &PlanContext) -> Plann
 
 /// Where nginx keeps its config on the target. Only the tests point it
 /// elsewhere, so the install and undo scripts can run against a scratch tree.
-fn nginx_dir() -> String {
+pub(crate) fn nginx_dir() -> String {
     std::env::var("DELIVER_NGINX_DIR").unwrap_or_else(|_| "/etc/nginx".into())
 }
 
@@ -637,7 +660,7 @@ const NGINX_LOCK_STALE_SECS: u64 = 600;
 /// Like the deploy lock, it holds back only on positive evidence: a lock
 /// directory that cannot be created at all (no such parent, no permission) is
 /// not another app's deploy, so the step says so and runs unserialized.
-fn with_nginx_lock(script: &str, sudo: &str, holder: &str) -> String {
+pub(crate) fn with_nginx_lock(script: &str, sudo: &str, holder: &str) -> String {
     let lock = shell_quote(&nginx_lock());
     let holder = shell_quote(holder);
     format!(
@@ -817,6 +840,30 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
                 format!("ship rendered {}", spec.conf),
                 ctx.copy(&staged, &format!("{root}/{}", conf_dir(&spec.conf))),
             ));
+        }
+    }
+
+    if let Some(settings) = crate::maintenance::settings(cfg)? {
+        let confs = maintenance_confs(cfg)?;
+        for (spec, destination) in specs.iter().zip(confs) {
+            let text = match rendered_confs.get(&spec.conf) {
+                Some(text) => text.clone(),
+                None => std::fs::read_to_string(ctx.repo_root.join(&spec.conf))?,
+            };
+            let page = crate::maintenance::page(&settings, &ctx.repo_root)?;
+            let text = crate::maintenance::inject(&text, &destination, &settings, &page)?;
+            let staged = format!("{}/{}", ctx.work_dir(), default_site_name(&spec.conf));
+            steps.push(PlannedStep::write_file(
+                format!("prepare maintenance gate for {}", spec.conf),
+                staged.clone(),
+                0o644,
+                text.clone(),
+            ));
+            steps.push(PlannedStep::command(
+                format!("ship maintenance-ready {}", spec.conf),
+                ctx.copy(&staged, &format!("{root}/{}", conf_dir(&spec.conf))),
+            ));
+            rendered_confs.insert(spec.conf.clone(), text);
         }
     }
 

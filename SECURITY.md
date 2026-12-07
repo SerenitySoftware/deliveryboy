@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-The current `0.1.x` beta line and the `main` branch receive security fixes.
+The current `0.4.x` beta line (currently `0.4.2`) and the `main` branch receive security fixes.
 Older beta versions may be asked to upgrade before a fix is backported.
 
 ## Report a vulnerability

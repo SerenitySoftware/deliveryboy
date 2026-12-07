@@ -458,6 +458,9 @@ impl LogsConfig {
 #[serde(deny_unknown_fields)]
 pub struct Service {
     pub deployer: String,
+    /// Managed nginx service to cover this service's release.
+    #[serde(default)]
+    pub maintenance: Option<String>,
     #[serde(default)]
     pub target: Option<String>,
     #[serde(default)]
@@ -1146,12 +1149,16 @@ services:
   worker:
     deployer: commands
     needs: [web]
+    maintenance: ingress
     config: {steps: [{ssh: "true"}]}
     logs: {command: "tail {follow} -n {tail} /var/log/worker.log"}
   cron:
     deployer: commands
     config: {steps: [{ssh: "true"}]}
     logs: {files: [/var/log/cron.log]}
+  ingress:
+    deployer: nginx-vhost
+    config: {conf: nginx/site.conf, maintenance: {health_path: /health}}
 "#;
 
     /// Collect every field path the loaded config serializes, marking whether

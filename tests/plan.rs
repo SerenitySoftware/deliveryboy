@@ -3306,6 +3306,86 @@ fn after_tag_failure_leaves_the_tag_for_a_safe_retry() {
 }
 
 #[test]
+fn after_tag_json_outcome_includes_release_and_after_tag_steps() {
+    for (name, after_cmd, want_ok) in [
+        ("after-tag-json-pass", "echo after-tag-ok", true),
+        ("after-tag-json-fail", "exit 1", false),
+    ] {
+        let dir = local_deploy_repo(name);
+        git_init_tagged(&dir, "tmp");
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["tag", "-d", "tmp"])
+            .output()
+            .unwrap();
+        let cfg = dir.join(".deliver.yml");
+        let body = std::fs::read_to_string(&cfg).unwrap().replace(
+            "  tag: {enabled: true}",
+            &format!("  tag: {{enabled: true}}\n  after_tag:\n    - command: {after_cmd}"),
+        );
+        std::fs::write(&cfg, body).unwrap();
+        for args in [vec!["add", "-A"], vec!["commit", "-qm", "add finalizer"]] {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(&args)
+                .output()
+                .unwrap();
+        }
+
+        let out = run_in(&dir, &["deploy", "--version", "2.0.0", "--json"]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.success(),
+            want_ok,
+            "stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+
+        let events: Vec<serde_json::Value> = stdout
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect("NDJSON line"))
+            .collect();
+        let finished: Vec<&serde_json::Value> = events
+            .iter()
+            .filter(|e| e["event"] == "step.finished")
+            .collect();
+        let outcome = events
+            .iter()
+            .find(|e| e["event"] == "deploy.outcome")
+            .expect("deploy.outcome event");
+        let steps = outcome["steps"].as_array().expect("outcome.steps array");
+
+        assert_eq!(outcome["ok"], want_ok);
+        assert!(
+            steps.len() >= 2,
+            "expected release + after-tag steps: {steps:?}"
+        );
+        assert_eq!(
+            steps.len(),
+            finished.len(),
+            "outcome.steps must match all step.finished events"
+        );
+        assert!(
+            steps.iter().any(|s| s["service"] == "after tag"),
+            "missing after-tag step: {steps:?}"
+        );
+        assert!(
+            steps.iter().any(|s| s["service"] != "after tag"),
+            "missing release step: {steps:?}"
+        );
+        for (step, event) in steps.iter().zip(finished.iter()) {
+            assert_eq!(step["ok"], event["ok"]);
+            assert_eq!(step["duration_ms"], event["duration_ms"]);
+            assert_eq!(step["elapsed"], event["elapsed"]);
+            assert!(step["elapsed"].as_str().unwrap_or("").ends_with('s'));
+        }
+    }
+}
+
+#[test]
 fn partial_deploy_does_not_include_after_tag_steps() {
     let dir = local_deploy_repo("after-tag-partial");
     let cfg = dir.join(".deliver.yml");

@@ -8,11 +8,11 @@ machine. No Delivery Boy account, daemon, or hosted runner is required.
 
 ## Status
 
-The CLI is in public beta. Releases include macOS and Linux binaries built and
-tested on the release operator's machine. Windows support still needs native
-command execution and a local Windows test host. The next release also builds a
-Windows x86-64 zip in local Docker with MinGW; a cross-build does not prove that
-Windows deployments work.
+The CLI is in public beta. Releases (currently `0.4.2`) include macOS and Linux
+binaries built and tested on the release operator's machine, plus an unsigned
+Windows x86-64 zip cross-built locally in Docker with MinGW. Windows support
+still needs native command execution and a local Windows test host; a
+cross-build does not prove that Windows deployments work.
 
 ## Install
 
@@ -32,8 +32,11 @@ cargo install --path .
 deliver --version
 ```
 
-Versioned macOS and Linux archives with SHA-256 checksums are attached to GitHub
-releases. Every install method provides the `deliver` command.
+Versioned macOS, Linux, and Windows x86-64 archives with SHA-256 checksums are
+attached to GitHub releases (currently `v0.4.2`). Every install method provides
+the `deliver` command. The CLI collects no telemetry or usage data; it only
+connects to the targets, tools, and optional Slack webhook you configure in
+`.deliver.yml`.
 
 The planned Homebrew command for macOS and Linux is **not yet available**:
 
@@ -44,10 +47,11 @@ brew install serenitysoftware/tap/deliveryboy
 The tap repository still needs to be created and published. Use Cargo or a
 release archive for now. WinGet packages will follow.
 
-For Windows x86-64, starting with the next release, download
-`deliveryboy-<version>-x86_64-pc-windows-gnu.zip` and `SHA256SUMS` from the
-[GitHub release](https://github.com/SerenitySoftware/deliveryboy/releases).
-In PowerShell, replace `<version>` with that release's version:
+For Windows x86-64 (available starting in `v0.4.1`; current release `v0.4.2`),
+download `deliveryboy-<version>-x86_64-pc-windows-gnu.zip` and `SHA256SUMS` from
+the [GitHub release](https://github.com/SerenitySoftware/deliveryboy/releases).
+In PowerShell, replace `<version>` with that release's version (for example,
+`0.4.2`):
 
 ```powershell
 $archive = 'deliveryboy-<version>-x86_64-pc-windows-gnu.zip'
@@ -117,6 +121,24 @@ never rendered as "nothing is deployed".
 `deliver logs` finishes that loop — it tails a Compose service with the deploy's
 own `docker compose` invocation, and any other service with the `logs:` block
 that says where its logs are.
+
+`deliver exec web -- <program> <args>` runs a one-off command in the live files
+or Hugo release, or in a running Compose container. Use `--container api` for a
+Compose project with several services. Normal output and command history scrub
+known secrets; opt-in `-it` consoles warn that raw bytes bypass the scrubber.
+
+## Planned maintenance
+
+For a managed nginx vhost, configure `config.maintenance.health_path` (for example,
+`/health`), then run `deliver maintenance on --service ingress`. Visitors get a
+“Back shortly” page with HTTP 503 and `Retry-After`; the health path stays live.
+`deliver maintenance off --service ingress` restores normal requests, and
+`deliver status --service ingress` shows the switch.
+
+Set `maintenance: ingress` on a Compose or migration service to cover a release
+from before its first step until verification succeeds. A failed release leaves
+maintenance on and prints the command to remove it. See the
+[maintenance settings](site/content/docs/deployers.md#maintenance-during-a-release).
 
 ## Every app on the box, one command
 
@@ -242,9 +264,14 @@ Homebrew Cargo comes first in your shell. These assignments affect only that
 command. Rustup installs the pinned compiler and components on first use.
 Tests also need Hugo installed and on PATH, as in CI.
 
+`task test:maintenance` checks the maintenance commands against a disposable
+nginx container. It needs Docker and Python 3 and stops its container on exit.
+
 When updating the compiler, change both `rust-toolchain.toml` and the CLI
 job's `dtolnay/rust-toolchain` version in `.github/workflows/ci.yml`, then run
 these checks and the three CI platforms.
+
+Release scripts keep compiled Cargo dependencies in `~/Library/Caches/deliveryboy-release-target` (or `${XDG_CACHE_HOME:-$HOME/.cache}/deliveryboy-release-target` on Linux); clear it with `rm -rf ~/Library/Caches/deliveryboy-release-target` (and `docker buildx prune --filter type=exec.cachemount` for Docker release caches).
 
 ## License
 
