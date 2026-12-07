@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.4.3 — 2026-12-07
+
+### Added
+
+- Add maintenance pages for managed nginx releases (#74).
+- Add `exec` for running commands on a single live release (#73).
+
+### Fixed
+
+- Stop recompiling the published crate during publish and verify (#80).
+- Fix incomplete and changed-tag Compose rollbacks (#75).
+
+### Changed
+
+- Disable `core.fsmonitor` on git subprocess helpers (#82).
+- Print and record per-step execution duration (#81).
+- Keep compiled Cargo dependencies across release steps (#79).
+- Update public CLI docs for 0.4.x and add site support, privacy, and favicon (#78).
+- Cross-compile the Linux `x86_64` release binary without emulation (#77).
+- Build the five local release targets in parallel (#76).
+- Run release checks beside builds and validate packaging first (#72).
+
 ## 0.4.2 — 2026-12-04
 
 ### Added
