@@ -1,0 +1,5 @@
+# Cross toolchain for the Windows release build; see Dockerfile.toolchain-linux-x86_64.
+FROM rust:1.94.0-bookworm@sha256:365468470075493dc4583f47387001854321c5a8583ea9604b297e67f01c5a4f
+
+RUN apt-get update && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 && rm -rf /var/lib/apt/lists/*
+RUN rustup target add x86_64-pc-windows-gnu
