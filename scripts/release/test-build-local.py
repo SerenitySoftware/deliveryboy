@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Test parallel local release builds with stand-ins; never build or publish a release."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,19 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/release/build-local.sh"
 CHECK_ARTIFACTS = ROOT / "scripts/release/check-artifacts.sh"
+
+TOOLCHAIN_FILES = ("Dockerfile.toolchain-linux-x86_64", "Dockerfile.toolchain-windows")
+
+TOOLCHAIN_TARGETS = {
+    "x86_64-unknown-linux-gnu": "linux-x86_64",
+    "x86_64-pc-windows-gnu": "windows",
+}
+
+
+def toolchain_image(name):
+    digest = hashlib.sha256((ROOT / f"scripts/release/Dockerfile.toolchain-{name}").read_bytes()).hexdigest()[:12]
+    return f"deliveryboy-release-toolchain:{name}-{os.uname().machine}-{digest}"
+
 
 TARGETS = (
     "aarch64-apple-darwin",
@@ -78,6 +92,19 @@ state = Path(os.environ["STATE"])
 args = sys.argv[1:]
 
 if args == ["info"]:
+    sys.exit(0)
+
+if args[:2] == ["image", "inspect"]:
+    if os.environ.get("PRESEED_TOOLCHAINS"):
+        sys.exit(0)
+    marker = state / ("toolchain-" + args[2].replace("/", "_").replace(":", "_"))
+    sys.exit(0 if marker.exists() else 1)
+
+if args[:2] == ["buildx", "build"] and "--load" in args:
+    tag = args[args.index("--tag") + 1]
+    (state / ("toolchain-" + tag.replace("/", "_").replace(":", "_"))).touch()
+    with (state / "toolchain-builds.log").open("a") as log:
+        log.write(args[args.index("--file") + 1] + "\\n")
     sys.exit(0)
 
 if args[:2] == ["buildx", "build"]:
@@ -162,7 +189,7 @@ RUSTC_STUB = "#!/bin/sh\nexit 0\n"
 
 
 class BuildLocalTest(unittest.TestCase):
-    def run_build(self, failures=(), slow=""):
+    def run_build(self, failures=(), slow="", preseed=False):
         with tempfile.TemporaryDirectory(prefix="build local ") as directory:
             root = Path(directory).resolve()
             tools = root / "bin"
@@ -171,6 +198,8 @@ class BuildLocalTest(unittest.TestCase):
             release.mkdir(parents=True)
             shutil.copy2(SCRIPT, release / SCRIPT.name)
             shutil.copy2(CHECK_ARTIFACTS, release / CHECK_ARTIFACTS.name)
+            for toolchain in TOOLCHAIN_FILES:
+                shutil.copy2(ROOT / "scripts/release" / toolchain, release / toolchain)
             (root / "README.md").write_text("readme\n")
             (root / "LICENSE").write_text("MIT\n")
 
@@ -201,6 +230,8 @@ class BuildLocalTest(unittest.TestCase):
                 FAIL_TARGETS=",".join(failures),
                 SLOW_TARGET=slow,
             )
+            if preseed:
+                env["PRESEED_TOOLCHAINS"] = "1"
             env.pop("CARGO_TARGET_DIR", None)
             env.pop("XDG_CACHE_HOME", None)
             result = subprocess.run(
@@ -235,7 +266,7 @@ class BuildLocalTest(unittest.TestCase):
                         archives[name] = sorted(zf.namelist())
             return result, files, dist_files, archives
 
-    def expected_log_block(self):
+    def expected_log_block(self, preseed=False):
         headers = {
             "aarch64-apple-darwin": "building macOS Apple Silicon",
             "x86_64-apple-darwin": "building macOS Intel",
@@ -243,10 +274,14 @@ class BuildLocalTest(unittest.TestCase):
             "x86_64-unknown-linux-gnu": "building x86_64-unknown-linux-gnu in local Docker",
             "x86_64-pc-windows-gnu": "building x86_64-pc-windows-gnu in local Docker",
         }
-        return "".join(
-            f"{headers[target]}\n{target} stdout\n{target} stderr\n"
-            for target in TARGETS
-        )
+        def block(target):
+            text = f"{headers[target]}\n{target} stdout\n{target} stderr\n"
+            if target in TOOLCHAIN_TARGETS:
+                verb = "reusing" if preseed else "building"
+                text = f"{verb} toolchain image {toolchain_image(TOOLCHAIN_TARGETS[target])}\n" + text
+            return text
+
+        return "".join(block(target) for target in TARGETS)
 
     def test_parallel_builds_ordered_logs_and_post_wait_checks(self):
         result, files, dist_files, archives = self.run_build()
@@ -317,6 +352,26 @@ class BuildLocalTest(unittest.TestCase):
             archives["deliveryboy-0.0.0-test-x86_64-pc-windows-gnu.zip"],
             ["LICENSE", "README.md", "deliver.exe"],
         )
+
+    def test_toolchain_images_are_built_once_and_passed_to_release_builds(self):
+        result, files, _, _ = self.run_build()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(
+            sorted(files["toolchain-builds.log"].split()),
+            [
+                "scripts/release/Dockerfile.toolchain-linux-x86_64",
+                "scripts/release/Dockerfile.toolchain-windows",
+            ],
+        )
+        for target, name in TOOLCHAIN_TARGETS.items():
+            args = json.loads(files[f"build-{target}.args"])
+            self.assertIn(f"TOOLCHAIN_IMAGE={toolchain_image(name)}", args)
+
+    def test_existing_toolchain_images_are_reused_without_apt_rebuild(self):
+        result, files, _, _ = self.run_build(preseed=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("toolchain-builds.log", files)
+        self.assertTrue(result.stdout.startswith(self.expected_log_block(preseed=True)), result.stdout)
 
     def test_any_single_failure_waits_for_all_prints_all_logs_and_stops(self):
         for failed in TARGETS:

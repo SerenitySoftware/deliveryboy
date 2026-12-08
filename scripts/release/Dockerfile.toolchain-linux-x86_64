@@ -1,0 +1,7 @@
+# Cross toolchain for the x86_64 Linux release build. build-local.sh builds this
+# once into a locally tagged image keyed by this file's checksum, so the slow apt
+# install is not repeated when Docker's build cache is cold or pruned.
+FROM rust:1.94.0-bookworm@sha256:365468470075493dc4583f47387001854321c5a8583ea9604b297e67f01c5a4f
+
+RUN apt-get update && apt-get install -y --no-install-recommends gcc-x86-64-linux-gnu libc6-dev-amd64-cross && rm -rf /var/lib/apt/lists/*
+RUN rustup target add x86_64-unknown-linux-gnu
