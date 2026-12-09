@@ -89,10 +89,47 @@ tasks:
         -e HOMEBREW_DEVELOPER=1
         homebrew/brew:latest
         bash /src/scripts/release/test-homebrew.sh
+  install:test:
+    desc: Install, upgrade, uninstall and validate published archives on this machine (NEW=0.4.2 OLD=0.4.0)
+    cmds:
+      - sh scripts/release/test-install-published.sh '{{.NEW}}' '{{.OLD}}'
+    requires:
+      vars: [NEW]
+  install:test:linux:
+    desc: Same test on clean Debian containers, amd64 and arm64 (NEW=0.4.2 OLD=0.4.0)
+    requires:
+      vars: [NEW]
+    cmds:
+      - for p in linux/amd64 linux/arm64; do docker run --rm --platform "$p" -v '{{.ROOT_DIR}}/scripts/release:/s:ro' debian:bookworm-slim@sha256:abd67ffcfa541b485a3dff59865ab629aa048a6c613e639d36e7456b0b229241 sh -c 'apt-get update -qq >/dev/null && apt-get install -y -qq curl ca-certificates git unzip >/dev/null && sh /s/test-install-published.sh {{.NEW}} {{.OLD}}' || exit 1; done
   build:
     desc: Build the deliver CLI
     cmds:
       - cargo build --locked
+  install:test:windows:
+    desc: Test a published zip upgrade on native Windows without sh.exe (NEW=0.4.2 OLD=0.4.0)
+    requires:
+      vars: [NEW, OLD]
+    cmds:
+      - powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/release/test-install.ps1 -Version '{{.NEW}}' -OldVersion '{{.OLD}}'
+  install:test:local:
+    desc: Test locally built macOS or Linux archives without publishing
+    requires:
+      vars: [VERSION, WORK_DIR]
+    cmds:
+      - scripts/release/test-install.sh '{{.VERSION}}' '{{.WORK_DIR}}/release'
+  install:test:local:linux:
+    desc: Test locally built archives in clean Debian containers, amd64 and arm64
+    requires:
+      vars: [VERSION, WORK_DIR]
+    cmds:
+      - for p in linux/amd64 linux/arm64; do docker run --rm --platform "$p" -v '{{.ROOT_DIR}}/scripts/release:/s:ro' -v '{{.WORK_DIR}}/release:/dist:ro' debian:bookworm-slim@sha256:abd67ffcfa541b485a3dff59865ab629aa048a6c613e639d36e7456b0b229241 sh -c 'apt-get update -qq >/dev/null && apt-get install -y -qq perl git unzip >/dev/null && sh /s/test-install.sh {{.VERSION}} /dist' || exit 1; done
+  install:test:windows:parse:
+    desc: Parse PowerShell syntax on Linux (does not prove native Windows execution)
+    cmds:
+      - >-
+        docker run --rm --platform linux/amd64 -v '{{.ROOT_DIR}}/scripts/release:/s:ro'
+        mcr.microsoft.com/powershell:7.4-debian-12@sha256:206a748b34deec1b64553fcfa92294fc871c2df5855e9f340df172756bef201f pwsh -NoProfile -Command
+        '$tokens = $null; $errors = $null; [System.Management.Automation.Language.Parser]::ParseFile("/s/test-install.ps1", [ref]$tokens, [ref]$errors) > $null; if ($errors.Count) { $errors; exit 1 }; Write-Output "PowerShell syntax passed (native Windows execution not tested)"'
   run:
     desc: Run deliver (pass arguments after --)
     cmds:
