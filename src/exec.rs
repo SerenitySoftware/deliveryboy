@@ -195,6 +195,7 @@ type Undo = (String, String, Target, String);
 
 /// SSH arguments for step execution. Non-interactive runs (`--yes` / `--json`)
 /// force `BatchMode=yes` so SSH never hangs on a password or host-key prompt.
+/// Idle keepalives come from [`Target::ssh_args`].
 pub(crate) fn ssh_args_for_run(target: &Target, non_interactive: bool) -> Vec<String> {
     let mut args = Vec::new();
     if non_interactive {
@@ -1597,6 +1598,10 @@ ssh:
                 "GlobalKnownHostsFile=/dev/null",
                 "-o",
                 "StrictHostKeyChecking=yes",
+                "-o",
+                "ServerAliveInterval=30",
+                "-o",
+                "ServerAliveCountMax=6",
             ]
         );
         let interactive = ssh_args_for_run(&target, false);
@@ -1608,6 +1613,49 @@ ssh:
             .iter()
             .any(|a| a == "GlobalKnownHostsFile=/dev/null"));
         assert!(interactive.iter().any(|a| a == "StrictHostKeyChecking=yes"));
+        assert!(interactive
+            .windows(2)
+            .any(|pair| pair == ["-o", "ServerAliveInterval=30"]));
+        assert!(interactive
+            .windows(2)
+            .any(|pair| pair == ["-o", "ServerAliveCountMax=6"]));
+    }
+
+    #[test]
+    fn ssh_options_override_keepalive_defaults_for_both_run_modes() {
+        let target: Target = serde_yaml::from_str(
+            r#"
+host: app.example.com
+dir: /srv/app
+ssh:
+  user: deploy
+  options:
+    - -o
+    - ServerAliveInterval=15
+    - -o
+    - ServerAliveCountMax=2
+"#,
+        )
+        .unwrap();
+        for non_interactive in [true, false] {
+            let args = ssh_args_for_run(&target, non_interactive);
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair == ["-o", "ServerAliveInterval=15"]),
+                "{args:?}"
+            );
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair == ["-o", "ServerAliveCountMax=2"]),
+                "{args:?}"
+            );
+            assert!(!args
+                .iter()
+                .any(|arg| arg.contains("ServerAliveInterval=30")));
+            assert!(!args.iter().any(|arg| arg.contains("ServerAliveCountMax=6")));
+            let batch = args.windows(2).any(|pair| pair == ["-o", "BatchMode=yes"]);
+            assert_eq!(batch, non_interactive, "{args:?}");
+        }
     }
 
     #[test]
