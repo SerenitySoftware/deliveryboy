@@ -310,6 +310,12 @@ impl Target {
     }
 
     /// Arguments for invoking ssh.
+    ///
+    /// A long silent remote command, such as a database migration, can outlast
+    /// an idle timeout. These arguments probe every 30 seconds and give up
+    /// after six missed replies. Values already present in `ssh.options` are
+    /// left as written: OpenSSH keeps the first `-o` for a keyword, and a
+    /// keyword set there is not repeated.
     pub fn ssh_args(&self) -> Vec<String> {
         let mut args = vec!["-p".to_string(), self.ssh.port.to_string()];
         if let Some(key) = &self.ssh.key {
@@ -340,6 +346,7 @@ impl Target {
             args.push(jump.clone());
         }
         args.extend(self.ssh.options.iter().cloned());
+        append_default_ssh_keepalives(&mut args, &self.ssh.options);
         args
     }
 
@@ -383,6 +390,46 @@ impl Target {
                 .map(|k| format!(" (key {k})"))
                 .unwrap_or_else(|| " (agent)".to_string());
             format!("ssh {}@{host}:{}{key}", self.ssh.user, self.ssh.port)
+        }
+    }
+}
+
+fn ssh_keyword_matches(value: &str, key: &str) -> bool {
+    let value = value.trim().to_ascii_lowercase();
+    value == key || value.starts_with(&format!("{key}=")) || value.starts_with(&format!("{key} "))
+}
+
+fn ssh_keyword_set(options: &[String], name: &str) -> bool {
+    let key = name.to_ascii_lowercase();
+    let mut index = 0;
+    while index < options.len() {
+        let arg = &options[index];
+        let configured = if arg == "-o" {
+            index += 1;
+            options
+                .get(index)
+                .is_some_and(|value| ssh_keyword_matches(value, &key))
+        } else if let Some(rest) = arg.strip_prefix("-o") {
+            !rest.is_empty() && ssh_keyword_matches(rest, &key)
+        } else {
+            ssh_keyword_matches(arg, &key)
+        };
+        if configured {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+fn append_default_ssh_keepalives(args: &mut Vec<String>, options: &[String]) {
+    for (name, value) in [
+        ("ServerAliveInterval", "ServerAliveInterval=30"),
+        ("ServerAliveCountMax", "ServerAliveCountMax=6"),
+    ] {
+        if !ssh_keyword_set(options, name) {
+            args.push("-o".into());
+            args.push(value.into());
         }
     }
 }
@@ -1394,5 +1441,73 @@ services:
             cfg.targets["prod"].ssh.known_hosts.as_deref(),
             Some("/checkout/root/.run/known_hosts")
         );
+    }
+}
+
+#[cfg(test)]
+mod ssh_keepalive_tests {
+    use super::Target;
+
+    fn has_option(args: &[String], value: &str) -> bool {
+        args.windows(2)
+            .any(|pair| pair[0] == "-o" && pair[1] == value)
+    }
+
+    #[test]
+    fn ssh_and_scp_args_keep_idle_connections_alive() {
+        let target: Target = serde_yaml::from_str("dir: /srv/app\n").unwrap();
+        for args in [target.ssh_args(), target.scp_args()] {
+            assert!(has_option(&args, "ServerAliveInterval=30"), "{args:?}");
+            assert!(has_option(&args, "ServerAliveCountMax=6"), "{args:?}");
+        }
+        let scp = target.scp_args();
+        assert!(has_option(&scp, "Port=22"), "{scp:?}");
+        assert!(!scp.iter().any(|arg| arg == "-p"));
+    }
+
+    #[test]
+    fn ssh_options_override_keepalive_defaults() {
+        let target: Target = serde_yaml::from_str(
+            r#"
+dir: /srv/app
+ssh:
+  options: ["-o", "ServerAliveInterval=15", "-oServerAliveCountMax=2"]
+"#,
+        )
+        .unwrap();
+        let args = target.ssh_args();
+        assert!(has_option(&args, "ServerAliveInterval=15"), "{args:?}");
+        assert!(
+            args.iter().any(|arg| arg == "-oServerAliveCountMax=2"),
+            "{args:?}"
+        );
+        assert!(!args
+            .iter()
+            .any(|arg| arg.contains("ServerAliveInterval=30")));
+        assert!(!args.iter().any(|arg| arg.contains("ServerAliveCountMax=6")));
+
+        let interval_only: Target = serde_yaml::from_str(
+            r#"
+dir: /srv/app
+ssh:
+  options: ["-o", "serveraliveinterval=45"]
+"#,
+        )
+        .unwrap();
+        let args = interval_only.ssh_args();
+        assert!(has_option(&args, "serveraliveinterval=45"), "{args:?}");
+        assert!(!args
+            .iter()
+            .any(|arg| arg.to_ascii_lowercase().contains("serveraliveinterval=30")));
+        assert!(has_option(&args, "ServerAliveCountMax=6"), "{args:?}");
+        let user_at = args
+            .iter()
+            .position(|arg| arg == "serveraliveinterval=45")
+            .unwrap();
+        let default_at = args
+            .iter()
+            .position(|arg| arg == "ServerAliveCountMax=6")
+            .unwrap();
+        assert!(user_at < default_at, "{args:?}");
     }
 }

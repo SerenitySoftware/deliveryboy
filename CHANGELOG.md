@@ -4,6 +4,9 @@
 
 ### Added
 
+- Keep idle SSH sessions alive by default (`ServerAliveInterval=30`,
+  `ServerAliveCountMax=6`). A value already set in `ssh.options` is left as
+  written.
 - A composite GitHub Action (`action.yml`) that installs a checksum-verified
   `deliver` release and runs a command in a workflow; see
   `docs/github-action.md`.
