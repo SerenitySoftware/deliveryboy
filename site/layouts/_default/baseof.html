@@ -21,6 +21,7 @@
     <meta name="twitter:card" content="summary_large_image">
     {{ $css := resources.Get "css/site.css" | minify | fingerprint }}
     <link rel="stylesheet" href="{{ $css.RelPermalink }}">
+    {{ partial "analytics.html" . }}
 </head>
 <body>
     {{ partial "header.html" . }}
