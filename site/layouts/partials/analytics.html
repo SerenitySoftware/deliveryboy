@@ -1,0 +1,7 @@
+{{- /* PostHog page analytics: production builds only, and only when a project key is set in hugo.toml. */ -}}
+{{- with .Site.Params.posthog -}}
+{{- if and hugo.IsProduction .key .host .assets -}}
+{{- $js := resources.Get "js/posthog.js" | minify | fingerprint -}}
+<script src="{{ $js.RelPermalink }}" integrity="{{ $js.Data.Integrity }}" data-key="{{ .key }}" data-host="{{ .host }}" data-assets="{{ .assets }}" defer></script>
+{{- end -}}
+{{- end -}}

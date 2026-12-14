@@ -7,6 +7,13 @@ enableRobotsTXT = true
 description = "Release from your own machine with no third-party release service required. Preview each step, deploy directly, verify, and roll back with the Delivery Boy CLI."
 github = "https://github.com/SerenitySoftware/deliveryboy"
 
+# PostHog page analytics (production builds only). The key is PostHog's public
+# project key, meant to ship in page source. Empty key = no script.
+[params.posthog]
+key = "phc_tTBVe2sfu3dAKDiv6QNmUZbzmFfpZ66AGw4eqcKiKeag"
+host = "https://us.i.posthog.com"
+assets = "https://us-assets.i.posthog.com"
+
 [markup]
   [markup.highlight]
     noClasses = false
