@@ -1,15 +1,20 @@
 # Changelog
 
-## Unreleased
+## 0.4.4 — 2026-12-14
 
 ### Added
 
-- Keep idle SSH sessions alive by default (`ServerAliveInterval=30`,
-  `ServerAliveCountMax=6`). A value already set in `ssh.options` is left as
-  written.
-- A composite GitHub Action (`action.yml`) that installs a checksum-verified
+- Add clean-machine install, upgrade, uninstall and validation tests (#71).
+- Add a composite GitHub Action (`action.yml`) that installs a checksum-verified
   `deliver` release and runs a command in a workflow; see
-  `docs/github-action.md`.
+  `docs/github-action.md` (#70).
+
+### Changed
+
+- Keep idle SSH sessions alive by default during silent remote commands
+  (`ServerAliveInterval=30`, `ServerAliveCountMax=6`); a value already set in
+  `ssh.options` is left as written (#85).
+- Reuse prebuilt cross-toolchain images in release builds (#84).
 
 ## 0.4.3 — 2026-12-07
 
