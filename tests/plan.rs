@@ -4245,7 +4245,12 @@ fn have_compose() -> bool {
 fn a_compose_file_that_does_not_validate_stops_the_deploy_at_preflight() {
     // It used to get as far as `start services`, after the live config was
     // overwritten — and that step's undo re-ran the same broken file.
-    let dir = compose_repo("compose-invalid", COMPOSE_ENV);
+    // Use ssh-layers here so this test only depends on docker/ssh/tar (which
+    // are present on Windows CI runners where rsync is not installed).
+    let dir = compose_repo(
+        "compose-invalid",
+        &format!("{COMPOSE_ENV}      image: {{transport: ssh-layers}}\n"),
+    );
     std::fs::write(
         dir.join("docker-compose.prod.yml"),
         "services: {app: {restrat: always}}\n",
@@ -4359,17 +4364,25 @@ fn compose_can_use_ssh_layers_transport_without_tarball_or_registry() {
 }
 
 #[test]
-fn compose_tarball_ship_omits_scp_compression_flag() {
-    let dir = compose_repo("compose-tarball-no-scp-c", "");
+fn compose_tarball_ship_uses_resumable_uncompressed_rsync_with_part_rename() {
+    let dir = compose_repo("compose-tarball-resumable-rsync", "");
     let text = String::from_utf8_lossy(&run_in(&dir, &["plan"]).stdout).to_string();
-    // Already-gzipped image tarball must not pass `-C` to scp.
+    // Image tarball is saved deterministically (`gzip -n`) so re-runs resume cleanly.
+    assert!(text.contains("| gzip -n >"), "{text}");
+    // Image tarball ships via resumable rsync to a `.part` temp file, then renames to the final path.
     let tar_line = text
         .lines()
-        .find(|line| line.contains("demo-image.tar.gz") && line.contains("scp "))
-        .expect("missing scp line for image tarball");
-    assert!(tar_line.contains("scp -p "), "{tar_line}");
-    assert!(!tar_line.contains("scp -C "), "{tar_line}");
-    // Uncompressed compose files still use `-C`.
+        .find(|line| line.contains("demo-image.tar.gz") && line.contains("rsync "))
+        .expect("missing rsync line for image tarball");
+    assert!(
+        tar_line.contains("rsync --partial --inplace -p "),
+        "{tar_line}"
+    );
+    assert!(tar_line.contains("demo-image.tar.gz.part → "), "{tar_line}");
+    assert!(!tar_line.contains(" -C"), "{tar_line}");
+    assert!(!tar_line.contains(" -z"), "{tar_line}");
+    assert!(!tar_line.contains("--compress"), "{tar_line}");
+    // Uncompressed compose files still use `scp -C -p`.
     let yml_line = text
         .lines()
         .find(|line| line.contains("docker-compose.yml") && line.contains("scp "))

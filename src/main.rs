@@ -26,6 +26,7 @@ mod secrets;
 mod shipping;
 mod source;
 mod symlink_swap;
+mod tarball_ship;
 mod ui;
 mod upload_lock;
 mod verify;
