@@ -395,7 +395,22 @@
         "files": { "description": "Compose files, shipped byte-for-byte.", "$ref": "#/definitions/stringList" },
         "project": { "description": "Compose project name (default the app name).", "type": "string" },
         "build": { "description": "Force (true) or skip (false) the local image build.", "type": "boolean" },
-        "image": { "description": "The image to build and ship.", "type": "object" },
+        "image": {
+          "description": "The image to build and ship.",
+          "type": "object",
+          "properties": {
+            "tag": { "type": "string" },
+            "context": { "type": "string" },
+            "dockerfile": { "type": "string" },
+            "platform": { "type": "string" },
+            "transport": {
+              "description": "How built images reach the target: `tarball` (default), `ssh-layers` (layer-diff pull over an SSH reverse tunnel; no external registry needed), or `registry`.",
+              "enum": ["tarball", "ssh-layers", "registry"]
+            },
+            "registry": { "type": "string" },
+            "extra_tags": { "$ref": "#/definitions/stringList" }
+          }
+        },
         "images": { "description": "Several images to build and ship.", "type": "array", "items": { "type": "object" } },
         "include": { "description": "Extra files shipped with the Compose files.", "$ref": "#/definitions/stringList" },
         "env_file": { "description": "The `.env` rendered for the containers (path, literals, from_secrets).", "type": "object" },

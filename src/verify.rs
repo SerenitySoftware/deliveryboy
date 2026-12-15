@@ -30,6 +30,7 @@ pub fn compile(check: &Value, ctx: &PlanContext) -> Result<PlannedStep> {
             rollback: None,
             cleanup: false,
             secret: false,
+            upload_lock: false,
             live_config: None,
             release_state: None,
             ingress_state: None,

@@ -497,6 +497,15 @@ fn run_step(
         }
         return Ok(true.into());
     }
+    let _upload_guard = if step.upload_lock && !target.is_local() {
+        let guard = crate::upload_lock::acquire(&step.label, json_mode);
+        if interrupt::count() > 0 {
+            return Ok(false.into());
+        }
+        guard
+    } else {
+        None
+    };
     match &step.kind {
         StepKind::Command { command, cwd } => {
             run_local_with_mode(command, cwd.as_ref(), json_mode).map(Into::into)
@@ -516,6 +525,10 @@ fn run_step(
             mode,
             content,
         } => write_file(path, *mode, content).map(Into::into),
+        StepKind::ShipImage { tags, sudo } => {
+            crate::image_ship::ship_images(target, host, tags, *sudo, non_interactive, json_mode)
+                .map(Into::into)
+        }
     }
 }
 
