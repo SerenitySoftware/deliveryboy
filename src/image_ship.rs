@@ -345,11 +345,17 @@ impl Drop for RegistryServer {
 fn handle_connection(mut stream: TcpStream, store: &RegistryStore) -> std::io::Result<()> {
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
     let mut reader = BufReader::new(stream.try_clone()?);
+    let peek = reader.fill_buf()?;
+    if peek.is_empty() || peek[0] == 0x16 {
+        // Empty EOF or TLS ClientHello (Docker probes HTTPS first on loopback
+        // before falling back to HTTP): close immediately without waiting for
+        // a newline, since a binary TLS ClientHello often contains no `\n` and
+        // the client keeps the socket open waiting for ServerHello.
+        return Ok(());
+    }
     let mut request_line = Vec::new();
     let n = reader.read_until(b'\n', &mut request_line)?;
-    if n == 0 || request_line.first() == Some(&0x16) {
-        // Empty EOF or TLS ClientHello (Docker probes HTTPS first on loopback
-        // before falling back to HTTP): close immediately.
+    if n == 0 {
         return Ok(());
     }
     let line = String::from_utf8_lossy(&request_line);
@@ -672,12 +678,21 @@ mod tests {
         assert!(v2.starts_with("HTTP/1.1 200 OK"), "{v2}");
         assert!(v2.contains("Docker-Distribution-Api-Version: registry/2.0"));
 
-        // 2. TLS ClientHello on loopback closes cleanly without crashing server
+        // 2. TLS ClientHello on loopback (no newline, socket kept open waiting
+        //    for ServerHello) must close immediately rather than timing out.
         {
             let mut tls_probe = TcpStream::connect(("127.0.0.1", port)).unwrap();
             tls_probe
+                .set_read_timeout(Some(std::time::Duration::from_millis(500)))
+                .unwrap();
+            tls_probe
                 .write_all(&[0x16, 0x03, 0x01, 0x00, 0x05])
                 .unwrap();
+            let mut resp = [0u8; 16];
+            let n = tls_probe
+                .read(&mut resp)
+                .expect("TLS probe should receive immediate EOF, not time out");
+            assert_eq!(n, 0, "expected immediate close on TLS ClientHello");
         }
 
         // 3. Manifest fetch by tag
