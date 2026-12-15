@@ -1,7 +1,14 @@
-{{- /* PostHog page analytics: production builds only, and only when a project key is set in hugo.toml. */ -}}
+{{- /* Page analytics: production builds only, and each service only when its key or site ID is set in hugo.toml. */ -}}
+{{- if hugo.IsProduction -}}
 {{- with .Site.Params.posthog -}}
-{{- if and hugo.IsProduction .key .host .assets -}}
+{{- if and .key .host .assets -}}
 {{- $js := resources.Get "js/posthog.js" | minify | fingerprint -}}
 <script src="{{ $js.RelPermalink }}" integrity="{{ $js.Data.Integrity }}" data-key="{{ .key }}" data-host="{{ .host }}" data-assets="{{ .assets }}" defer></script>
+{{- end -}}
+{{- end -}}
+{{- with .Site.Params.fathom -}}
+{{- if .site -}}
+<script src="https://cdn.usefathom.com/script.js" data-site="{{ .site }}" defer></script>
+{{- end -}}
 {{- end -}}
 {{- end -}}
