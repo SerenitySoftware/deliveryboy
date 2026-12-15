@@ -4245,7 +4245,12 @@ fn have_compose() -> bool {
 fn a_compose_file_that_does_not_validate_stops_the_deploy_at_preflight() {
     // It used to get as far as `start services`, after the live config was
     // overwritten — and that step's undo re-ran the same broken file.
-    let dir = compose_repo("compose-invalid", COMPOSE_ENV);
+    // Use ssh-layers here so this test only depends on docker/ssh/tar (which
+    // are present on Windows CI runners where rsync is not installed).
+    let dir = compose_repo(
+        "compose-invalid",
+        &format!("{COMPOSE_ENV}      image: {{transport: ssh-layers}}\n"),
+    );
     std::fs::write(
         dir.join("docker-compose.prod.yml"),
         "services: {app: {restrat: always}}\n",
