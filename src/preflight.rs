@@ -64,6 +64,12 @@ fn tools_needed(plan: &[ServicePlan]) -> BTreeSet<String> {
                     tools.insert("tar".into());
                     tools.insert("ssh".into());
                 }
+                StepKind::ShipTarball { .. } => {
+                    if step.remote_tools.iter().any(|t| t == "rsync") {
+                        tools.insert("rsync".into());
+                        tools.insert("ssh".into());
+                    }
+                }
             }
         }
     }

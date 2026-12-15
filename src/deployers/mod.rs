@@ -116,6 +116,14 @@ pub enum StepKind {
         tags: Vec<String>,
         sudo: bool,
     },
+    /// Ship a pre-compressed tarball (such as a Docker image archive) to the
+    /// target using a resumable transfer (`rsync --partial --inplace -p`, no
+    /// extra compression) into `<dest>.part`, retrying transient drops with
+    /// backoff and atomically renaming to `<dest>` once complete.
+    ShipTarball {
+        src: String,
+        dest: String,
+    },
 }
 
 /// A long-lived config file on the target that a step overwrites, carried
@@ -436,6 +444,41 @@ impl PlannedStep {
         }
     }
 
+    /// Ship a pre-compressed tarball to the target via resumable `rsync` to a
+    /// `.part` temporary path, retrying drops with backoff and renaming to
+    /// `dest` on completion.
+    pub fn ship_tarball(
+        label: impl Into<String>,
+        src: impl Into<String>,
+        dest: impl Into<String>,
+        is_local: bool,
+    ) -> Self {
+        let remote_tools = if is_local {
+            Vec::new()
+        } else {
+            vec!["rsync".to_string()]
+        };
+        Self {
+            label: label.into(),
+            kind: StepKind::ShipTarball {
+                src: src.into(),
+                dest: dest.into(),
+            },
+            rollback: None,
+            cleanup: false,
+            secret: false,
+            upload_lock: true,
+            live_config: None,
+            release_state: None,
+            ingress_state: None,
+            log_source: None,
+            nginx_log_default: false,
+            remote_tools,
+            cert_domains: Vec::new(),
+            compose_project: None,
+        }
+    }
+
     /// Serialize this step against other local `deliver` uploads sharing the
     /// same machine's uplink.
     pub fn with_upload_lock(mut self) -> Self {
@@ -552,6 +595,7 @@ impl PlannedStep {
             StepKind::Http { .. } => "http",
             StepKind::WriteFile { .. } => "write",
             StepKind::ShipImage { .. } => "ssh-layers",
+            StepKind::ShipTarball { .. } => "rsync",
         }
     }
 
@@ -565,6 +609,12 @@ impl PlannedStep {
             }
             StepKind::ShipImage { tags, .. } => {
                 format!("ssh-layers pull ({})", tags.join(", "))
+            }
+            StepKind::ShipTarball { src, dest } => {
+                format!(
+                    "rsync --partial --inplace -p {src} → {} → {dest}",
+                    crate::tarball_ship::part_path(dest)
+                )
             }
         }
     }

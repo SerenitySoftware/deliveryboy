@@ -1005,21 +1005,20 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
         match transport.as_str() {
             "tarball" => {
                 let tar = format!("{}/{}-image.tar.gz", ctx.work_dir(), ctx.app);
+                let remote_tar = format!("{root}/{}-image.tar.gz", ctx.app);
                 steps.push(PlannedStep::command(
                     format!("save {tag} → tarball"),
                     format!(
-                        "mkdir -p \"$(dirname {tar})\" && docker save {} | gzip > {tar}",
+                        "mkdir -p \"$(dirname {tar})\" && docker save {} | gzip -n > {tar}",
                         shipped_tags.join(" ")
                     ),
                 ));
-                steps.push(
-                    PlannedStep::command(
-                        format!("ship image → {}", ctx.dest_label()),
-                        ctx.copy(&tar, &root),
-                    )
-                    .with_upload_lock(),
-                );
-                let remote_tar = format!("{root}/{}-image.tar.gz", ctx.app);
+                steps.push(PlannedStep::ship_tarball(
+                    format!("ship image → {}", ctx.dest_label()),
+                    tar.clone(),
+                    remote_tar.clone(),
+                    ctx.target.is_local(),
+                ));
                 if !mark_before_build {
                     steps.push(mark_rollback());
                 }

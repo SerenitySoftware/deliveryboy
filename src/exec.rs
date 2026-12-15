@@ -206,7 +206,7 @@ pub(crate) fn ssh_args_for_run(target: &Target, non_interactive: bool) -> Vec<St
     args
 }
 
-fn forward_scrubbed_lines(bytes: &[u8], to_stderr: bool) {
+pub(crate) fn forward_scrubbed_lines(bytes: &[u8], to_stderr: bool) {
     for line in String::from_utf8_lossy(bytes).lines() {
         let clean = scrub(line);
         if to_stderr {
@@ -527,6 +527,10 @@ fn run_step(
         } => write_file(path, *mode, content).map(Into::into),
         StepKind::ShipImage { tags, sudo } => {
             crate::image_ship::ship_images(target, host, tags, *sudo, non_interactive, json_mode)
+                .map(Into::into)
+        }
+        StepKind::ShipTarball { src, dest } => {
+            crate::tarball_ship::ship_tarball(target, host, src, dest, non_interactive, json_mode)
                 .map(Into::into)
         }
     }
