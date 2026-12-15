@@ -59,6 +59,11 @@ fn tools_needed(plan: &[ServicePlan]) -> BTreeSet<String> {
                 }
                 // Written by the CLI itself — no external tool needed.
                 StepKind::WriteFile { .. } => {}
+                StepKind::ShipImage { .. } => {
+                    tools.insert("docker".into());
+                    tools.insert("tar".into());
+                    tools.insert("ssh".into());
+                }
             }
         }
     }

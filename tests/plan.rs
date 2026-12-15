@@ -4332,6 +4332,52 @@ fn compose_can_use_a_registry_instead() {
 }
 
 #[test]
+fn compose_can_use_ssh_layers_transport_without_tarball_or_registry() {
+    let dir = compose_repo(
+        "compose-ssh-layers",
+        "      image: {tag: 'demo:latest', transport: ssh-layers, extra_tags: ['{sha}']}\n",
+    );
+    let out = run_in(&dir, &["plan"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(text.contains("ship image layers →"), "{text}");
+    assert!(text.contains("[ssh-layers]"), "{text}");
+    assert!(text.contains("ssh-layers pull (demo:latest,"), "{text}");
+    assert!(!text.contains("docker save"), "{text}");
+    assert!(!text.contains("docker load -i"), "{text}");
+    assert!(!text.contains("docker push"), "{text}");
+    // Rollback tag is still marked before the new image overwrites `:latest`.
+    let mark = text
+        .find("mark the current image as rollback")
+        .expect("missing rollback mark");
+    let ship = text.find("ship image layers →").expect("missing ship step");
+    assert!(mark < ship, "{text}");
+}
+
+#[test]
+fn compose_tarball_ship_omits_scp_compression_flag() {
+    let dir = compose_repo("compose-tarball-no-scp-c", "");
+    let text = String::from_utf8_lossy(&run_in(&dir, &["plan"]).stdout).to_string();
+    // Already-gzipped image tarball must not pass `-C` to scp.
+    let tar_line = text
+        .lines()
+        .find(|line| line.contains("demo-image.tar.gz") && line.contains("scp "))
+        .expect("missing scp line for image tarball");
+    assert!(tar_line.contains("scp -p "), "{tar_line}");
+    assert!(!tar_line.contains("scp -C "), "{tar_line}");
+    // Uncompressed compose files still use `-C`.
+    let yml_line = text
+        .lines()
+        .find(|line| line.contains("docker-compose.yml") && line.contains("scp "))
+        .expect("missing scp line for docker-compose.yml");
+    assert!(yml_line.contains("scp -C -p "), "{yml_line}");
+}
+
+#[test]
 fn compose_files_are_shipped_unmodified_and_used_in_order() {
     let dir = compose_repo("compose-files", "");
     let text = String::from_utf8_lossy(&run_in(&dir, &["plan"]).stdout).to_string();

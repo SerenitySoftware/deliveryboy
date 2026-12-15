@@ -24,7 +24,9 @@ Before a local macOS swap, Delivery Boy refuses an existing live path that is no
 
 ## `docker-compose`
 
-Build an image locally, ship it as a tarball or through a registry, preserve the Compose files byte-for-byte, start infrastructure, run release commands, and check the live service.
+Build an image locally, ship it as a tarball, by layer diff over SSH (`transport: ssh-layers`), or through a registry, preserve the Compose files byte-for-byte, start infrastructure, run release commands, and check the live service.
+
+With `transport: ssh-layers`, Delivery Boy serves the locally built image over an ephemeral loopback Docker Registry v2 endpoint tunneled through `ssh -R`. The target's `docker pull` skips every layer digest it already holds and downloads only the changed layers, without an external registry or a full-image tarball on disk. Heavy image uploads across concurrent `deliver` runs on the same machine automatically queue behind one another so parallel deploys do not contend for the same uplink, and `scp` omits `-C` compression when copying already-compressed archives (`.tar.gz`, `.dmg`, `.zip`, etc.).
 
 A project whose services only pull published images is deployed without building anything: the config is shipped, the backup taken, the project brought up, checked and recorded. Delivery Boy builds when the service declares an `image:` block, when a Compose service has a `build:`, or when a Compose service names the tag this deploy would produce; `build: true` or `build: false` in the service config settles it either way. A Compose file that cannot be read or parsed is treated as building, since not knowing is not evidence of a pull-only project.
 

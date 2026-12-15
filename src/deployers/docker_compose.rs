@@ -18,7 +18,7 @@
 //!       tag: amplifier:latest
 //!       context: .
 //!       platform: linux/amd64
-//!       transport: tarball          # tarball (default) | registry
+//!       transport: tarball          # tarball (default) | ssh-layers | registry
 //!       extra_tags: ["{version}", "{sha}"]
 //!     env_file:
 //!       path: .env
@@ -1012,10 +1012,13 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
                         shipped_tags.join(" ")
                     ),
                 ));
-                steps.push(PlannedStep::command(
-                    format!("ship image → {}", ctx.dest_label()),
-                    ctx.copy(&tar, &root),
-                ));
+                steps.push(
+                    PlannedStep::command(
+                        format!("ship image → {}", ctx.dest_label()),
+                        ctx.copy(&tar, &root),
+                    )
+                    .with_upload_lock(),
+                );
                 let remote_tar = format!("{root}/{}-image.tar.gz", ctx.app);
                 if !mark_before_build {
                     steps.push(mark_rollback());
@@ -1039,6 +1042,16 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
                         .into_cleanup(),
                 );
             }
+            "ssh-layers" => {
+                if !mark_before_build {
+                    steps.push(mark_rollback());
+                }
+                steps.push(PlannedStep::ship_image(
+                    format!("ship image layers → {}", ctx.dest_label()),
+                    shipped_tags.clone(),
+                    ctx.sudo,
+                ));
+            }
             "registry" => {
                 let registry = image
                     .and_then(|i| i.get("registry"))
@@ -1049,10 +1062,13 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
                 for t in &shipped_tags {
                     let name = t.rsplit('/').next().unwrap_or(t);
                     let remote = format!("{}/{name}", registry.trim_end_matches('/'));
-                    steps.push(PlannedStep::command(
-                        format!("push {remote}"),
-                        format!("docker tag {t} {remote} && docker push {remote}"),
-                    ));
+                    steps.push(
+                        PlannedStep::command(
+                            format!("push {remote}"),
+                            format!("docker tag {t} {remote} && docker push {remote}"),
+                        )
+                        .with_upload_lock(),
+                    );
                 }
                 let primary = format!(
                     "{}/{}",
@@ -1095,7 +1111,9 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
                     );
                 }
             }
-            other => bail!("docker-compose: unknown image.transport '{other}' (tarball|registry)"),
+            other => bail!(
+                "docker-compose: unknown image.transport '{other}' (tarball|ssh-layers|registry)"
+            ),
         }
     }
 

@@ -109,6 +109,13 @@ pub enum StepKind {
         #[serde(skip_serializing)]
         content: String,
     },
+    /// Ship locally built Docker image(s) by sending only layers the target
+    /// daemon does not already have, over an ephemeral loopback registry
+    /// tunneled through `ssh -R`.
+    ShipImage {
+        tags: Vec<String>,
+        sudo: bool,
+    },
 }
 
 /// A long-lived config file on the target that a step overwrites, carried
@@ -261,6 +268,11 @@ pub struct PlannedStep {
     /// placeholder instead of its contents.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub secret: bool,
+    /// True when the step performs a heavy network upload (such as shipping a
+    /// container image) and should serialize against other `deliver` processes
+    /// sharing the same machine's uplink.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub upload_lock: bool,
     /// Cleanup steps run after the service's real steps, are never rolled back,
     /// and never fail a deploy. On failure they're skipped so the intermediate
     /// artifacts survive for debugging.
@@ -316,6 +328,7 @@ impl PlannedStep {
             rollback: None,
             cleanup: false,
             secret: false,
+            upload_lock: false,
             live_config: None,
             release_state: None,
             ingress_state: None,
@@ -340,6 +353,7 @@ impl PlannedStep {
             rollback: None,
             cleanup: false,
             secret: false,
+            upload_lock: false,
             live_config: None,
             release_state: None,
             ingress_state: None,
@@ -359,6 +373,7 @@ impl PlannedStep {
             rollback: None,
             cleanup: false,
             secret: false,
+            upload_lock: false,
             live_config: None,
             release_state: None,
             ingress_state: None,
@@ -387,6 +402,7 @@ impl PlannedStep {
             rollback: None,
             cleanup: false,
             secret: true,
+            upload_lock: false,
             live_config: None,
             release_state: None,
             ingress_state: None,
@@ -396,6 +412,35 @@ impl PlannedStep {
             cert_domains: Vec::new(),
             compose_project: None,
         }
+    }
+
+    /// Ship locally built Docker image(s) over an SSH reverse-tunneled
+    /// ephemeral loopback registry, transferring only layers missing on the
+    /// target.
+    pub fn ship_image(label: impl Into<String>, tags: Vec<String>, sudo: bool) -> Self {
+        Self {
+            label: label.into(),
+            kind: StepKind::ShipImage { tags, sudo },
+            rollback: None,
+            cleanup: false,
+            secret: false,
+            upload_lock: true,
+            live_config: None,
+            release_state: None,
+            ingress_state: None,
+            log_source: None,
+            nginx_log_default: false,
+            remote_tools: vec!["docker".to_string()],
+            cert_domains: Vec::new(),
+            compose_project: None,
+        }
+    }
+
+    /// Serialize this step against other local `deliver` uploads sharing the
+    /// same machine's uplink.
+    pub fn with_upload_lock(mut self) -> Self {
+        self.upload_lock = true;
+        self
     }
 
     /// Mark this as a cleanup step (runs last, non-fatal, skipped on failure).
@@ -424,6 +469,7 @@ impl PlannedStep {
             rollback: None,
             cleanup: false,
             secret: false,
+            upload_lock: false,
             live_config: None,
             release_state: None,
             ingress_state: None,
@@ -505,6 +551,7 @@ impl PlannedStep {
             StepKind::Ssh { .. } => "ssh",
             StepKind::Http { .. } => "http",
             StepKind::WriteFile { .. } => "write",
+            StepKind::ShipImage { .. } => "ssh-layers",
         }
     }
 
@@ -515,6 +562,9 @@ impl PlannedStep {
             // Never echo the contents — that's the point of this step kind.
             StepKind::WriteFile { path, mode, .. } => {
                 format!("{path} (mode {mode:o}, contents hidden)")
+            }
+            StepKind::ShipImage { tags, .. } => {
+                format!("ssh-layers pull ({})", tags.join(", "))
             }
         }
     }
@@ -573,8 +623,19 @@ impl PlanContext {
             return format!("cp {flags} {sources} {dest_dir}/");
         }
         let recurse = if recursive { "-r " } else { "" };
+        // Skip SSH zlib compression (`-C`) when every file is already
+        // compressed: recompressing a `.tar.gz` or `.dmg` burns CPU on both
+        // ends for zero wire savings.
+        let compress = if !recursive
+            && !srcs.is_empty()
+            && srcs.iter().all(|src| is_already_compressed(src))
+        {
+            ""
+        } else {
+            "-C "
+        };
         format!(
-            "scp -C -p {recurse}{} {sources} {}{dest_dir}/",
+            "scp {compress}-p {recurse}{} {sources} {}{dest_dir}/",
             self.target.scp_args().join(" "),
             self.target.dest_prefix(&self.host)
         )
@@ -602,6 +663,24 @@ impl PlanContext {
             self.host.clone()
         }
     }
+}
+
+/// True when `path` (possibly single-quoted for `sh`) names a file whose format
+/// is already compressed, so passing `-C` to `scp` would only waste CPU on both
+/// ends trying to zlib-compress incompressible bytes.
+pub(crate) fn is_already_compressed(path: &str) -> bool {
+    let trimmed = path.trim();
+    let unquoted = trimmed
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .unwrap_or(trimmed);
+    let lower = unquoted.to_ascii_lowercase();
+    [
+        ".gz", ".tgz", ".zst", ".zstd", ".xz", ".txz", ".bz2", ".tbz2", ".zip", ".dmg", ".7z",
+        ".lz4", ".br", ".png", ".jpg", ".jpeg", ".webp", ".mp4", ".woff2",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
 }
 
 /// Read a string field from a service's `config:` block.
@@ -762,5 +841,39 @@ publish:
             })
             .collect();
         assert!(http.len() >= 6 && http.iter().all(|follow| !follow));
+    }
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+
+    #[test]
+    fn scp_omits_compression_for_already_compressed_archives() {
+        let mut fixture = http_test_support::Context::new();
+        fixture.ctx.target =
+            serde_yaml::from_str("{host: box.example.test, user: deploy, dir: /srv/app}").unwrap();
+        fixture.ctx.host = "box.example.test".into();
+
+        let tar_gz = fixture.ctx.copy("/tmp/app-image.tar.gz", "/srv/app");
+        assert!(tar_gz.starts_with("scp -p "), "{tar_gz}");
+        assert!(!tar_gz.contains(" -C "), "{tar_gz}");
+
+        let quoted_dmg = fixture.ctx.copy("'/tmp/App 1.0.dmg'", "/srv/app");
+        assert!(quoted_dmg.starts_with("scp -p "), "{quoted_dmg}");
+        assert!(!quoted_dmg.contains(" -C "), "{quoted_dmg}");
+
+        let compose = fixture.ctx.copy("docker-compose.yml", "/srv/app");
+        assert!(compose.starts_with("scp -C -p "), "{compose}");
+
+        let mixed = fixture.ctx.copy_many(
+            &["app-image.tar.gz".into(), "docker-compose.yml".into()],
+            "/srv/app",
+            false,
+        );
+        assert!(mixed.starts_with("scp -C -p "), "{mixed}");
+
+        let dir = fixture.ctx.copy_dir("bundle.gz", "/srv/app");
+        assert!(dir.starts_with("scp -C -p -r "), "{dir}");
     }
 }
