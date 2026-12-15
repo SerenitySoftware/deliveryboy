@@ -11,12 +11,138 @@
 //! reader from growing a second, subtly different idea of how a target is read.
 
 use crate::config::Target;
+use crate::secrets::redact::scrub;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 /// Single-quote a path for `sh`.
 pub fn shell_quote(path: &str) -> String {
     format!("'{}'", path.replace('\'', r"'\''"))
+}
+
+/// Quote `s` for `sh` only when it contains whitespace or shell metacharacters.
+pub fn quote_if_needed(s: &str) -> String {
+    let safe = !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'.' | b'/' | b':' | b'=' | b',' | b'-' | b'@' | b'+'
+                )
+        });
+    if safe {
+        s.to_string()
+    } else {
+        shell_quote(s)
+    }
+}
+
+/// Default backoff delays between rollback / lock-release retries after an SSH
+/// connection error: 5 attempts total (1 initial + 4 retries) over ~2 minutes.
+pub const DEFAULT_ROLLBACK_RETRY_DELAYS: &[Duration] = &[
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+];
+
+/// Backoff delays between rollback / lock-release retries.
+///
+/// Tests may override the schedule with `DELIVER_ROLLBACK_RETRY_DELAYS_MS`
+/// (comma-separated milliseconds, e.g. `10,10,10,10`).
+pub fn rollback_retry_delays() -> Vec<Duration> {
+    if let Ok(raw) = std::env::var("DELIVER_ROLLBACK_RETRY_DELAYS_MS") {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let parsed: Option<Vec<Duration>> = trimmed
+            .split(',')
+            .map(|part| part.trim().parse::<u64>().ok().map(Duration::from_millis))
+            .collect();
+        if let Some(delays) = parsed {
+            return delays;
+        }
+    }
+    DEFAULT_ROLLBACK_RETRY_DELAYS.to_vec()
+}
+
+/// Format a retry delay for human-readable stderr messages.
+pub fn format_delay(delay: Duration) -> String {
+    if delay.as_secs() > 0 && delay.subsec_millis() == 0 {
+        format!("{}s", delay.as_secs())
+    } else if delay.as_secs() > 0 {
+        format!("{:.1}s", delay.as_secs_f64())
+    } else {
+        format!("{}ms", delay.as_millis())
+    }
+}
+
+/// Whether `out` represents a transient SSH connection failure worth retrying,
+/// as opposed to a remote command error or a permanent SSH auth/host-key error.
+///
+/// OpenSSH exits 255 on SSH-level failures and returns the remote command's
+/// exit status otherwise. Local targets never use SSH, so they never qualify.
+pub fn is_ssh_connection_error(target: &Target, out: &Output) -> bool {
+    if target.is_local() || out.status.success() {
+        return false;
+    }
+    match out.status.code() {
+        None => true,
+        Some(255) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+            let permanent = [
+                "permission denied",
+                "host key verification failed",
+                "remote host identification has changed",
+                "bad configuration option",
+                "no such identity",
+            ];
+            !permanent.iter().any(|needle| stderr.contains(needle))
+        }
+        Some(_) => false,
+    }
+}
+
+/// A short, scrubbed summary of a failed SSH attempt for retry messages.
+pub fn ssh_error_summary(out: &Output) -> String {
+    let first_err = String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_string);
+    match first_err {
+        Some(line) => scrub(&line),
+        None => match out.status.code() {
+            Some(code) => format!("exit {code}"),
+            None => "terminated by signal".to_string(),
+        },
+    }
+}
+
+/// Format an exact, scrubbed command an operator can copy-paste to run
+/// `remote_cmd` on `target`/`host` by hand.
+pub fn format_manual_command(target: &Target, host: &str, remote_cmd: &str) -> String {
+    if target.is_local() {
+        return scrub(remote_cmd);
+    }
+    let mut parts = vec!["ssh".to_string()];
+    if target.ssh.port != 22 {
+        parts.push("-p".to_string());
+        parts.push(target.ssh.port.to_string());
+    }
+    if let Some(key) = &target.ssh.key {
+        parts.push("-i".to_string());
+        parts.push(quote_if_needed(key));
+    }
+    if let Some(jump) = &target.ssh.jump {
+        parts.push("-J".to_string());
+        parts.push(quote_if_needed(jump));
+    }
+    parts.push(quote_if_needed(&format!("{}@{host}", target.ssh.user)));
+    parts.push(shell_quote(remote_cmd));
+    scrub(&parts.join(" "))
 }
 
 /// A marker no config file or release id will contain, used to frame each
@@ -29,27 +155,27 @@ pub fn nonce() -> String {
     format!("__DELIVER_CFG_{:016x}_{}__", nanos, std::process::id())
 }
 
-/// Run a read-only script on the target and capture its stdout.
-///
-/// `method: local` reads this machine, matching how [`crate::exec::run_ssh`]
-/// treats a local target. stderr is discarded: every caller reports a failed
-/// read as its own line rather than letting ssh's noise land in the output.
-pub fn capture(target: &Target, host: &str, script: &str) -> std::io::Result<String> {
-    let out = if target.is_local() {
-        Command::new("sh")
-            .arg("-c")
-            .arg(script)
-            .stderr(Stdio::null())
-            .output()?
+/// Run a script on the target and capture its full output (status, stdout, stderr).
+pub fn capture_output(target: &Target, host: &str, script: &str) -> std::io::Result<Output> {
+    if target.is_local() {
+        Command::new("sh").arg("-c").arg(script).output()
     } else {
         Command::new("ssh")
             .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"])
             .args(target.ssh_args())
             .arg(format!("{}@{host}", target.ssh.user))
             .arg(script)
-            .stderr(Stdio::null())
-            .output()?
-    };
+            .output()
+    }
+}
+
+/// Run a read-only script on the target and capture its stdout.
+///
+/// `method: local` reads this machine, matching how [`crate::exec::run_ssh`]
+/// treats a local target. stderr is discarded: every caller reports a failed
+/// read as its own line rather than letting ssh's noise land in the output.
+pub fn capture(target: &Target, host: &str, script: &str) -> std::io::Result<String> {
+    let out = capture_output(target, host, script)?;
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
@@ -254,6 +380,101 @@ mod tests {
         assert_eq!(
             String::from_utf8(output).unwrap(),
             "unchanged\r\n[redacted:STREAM_TOKEN]\n\u{fffd}[redacted:STREAM_TOKEN]"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_connection_error_classification_distinguishes_transport_from_command_and_auth() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let ssh_target: Target =
+            serde_yaml::from_str("method: ssh\nhost: app.example.com\ndir: /srv/app\n").unwrap();
+        let local_target: Target =
+            serde_yaml::from_str("method: local\nhost: localhost\ndir: /tmp/app\n").unwrap();
+
+        let make_output = |code: i32, stderr: &str| Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: Vec::new(),
+            stderr: stderr.as_bytes().to_vec(),
+        };
+
+        // Exit 255 with transient connection drop -> retryable on SSH targets.
+        assert!(is_ssh_connection_error(
+            &ssh_target,
+            &make_output(
+                255,
+                "ssh: connect to host app.example.com port 22: Undefined error: 0\n"
+            )
+        ));
+        assert!(is_ssh_connection_error(
+            &ssh_target,
+            &make_output(
+                255,
+                "ssh: connect to host app.example.com port 22: Connection refused\n"
+            )
+        ));
+
+        // Exit 255 with permanent auth or host-key errors -> NOT retryable.
+        assert!(!is_ssh_connection_error(
+            &ssh_target,
+            &make_output(255, "Permission denied (publickey).\n")
+        ));
+        assert!(!is_ssh_connection_error(
+            &ssh_target,
+            &make_output(255, "Host key verification failed.\n")
+        ));
+
+        // Remote command failure (exit 1, 2, 127) -> NOT retryable.
+        assert!(!is_ssh_connection_error(
+            &ssh_target,
+            &make_output(1, "nginx: configuration file test failed\n")
+        ));
+        assert!(!is_ssh_connection_error(
+            &ssh_target,
+            &make_output(127, "sh: foo: command not found\n")
+        ));
+
+        // Local targets never retry as SSH connection errors, even on exit 255.
+        assert!(!is_ssh_connection_error(
+            &local_target,
+            &make_output(255, "local command exited 255\n")
+        ));
+    }
+
+    #[test]
+    fn manual_command_formats_ssh_and_local_targets_cleanly() {
+        let ssh_default: Target = serde_yaml::from_str(
+            "method: ssh\nhost: app.example.com\ndir: /srv/app\nssh:\n  user: deploy\n",
+        )
+        .unwrap();
+        assert_eq!(
+            format_manual_command(
+                &ssh_default,
+                "app.example.com",
+                "sudo rmdir /srv/app.deliver-lock"
+            ),
+            "ssh deploy@app.example.com 'sudo rmdir /srv/app.deliver-lock'"
+        );
+
+        let ssh_custom: Target = serde_yaml::from_str(
+            "method: ssh\nhost: app.example.com\ndir: /srv/app\nssh:\n  user: deploy\n  port: 2222\n  key: /tmp/my key\n  jump: bastion.example.com\n",
+        )
+        .unwrap();
+        assert_eq!(
+            format_manual_command(
+                &ssh_custom,
+                "app.example.com",
+                "sudo rm -f /srv/app/app-image.tar.gz.part"
+            ),
+            "ssh -p 2222 -i '/tmp/my key' -J bastion.example.com deploy@app.example.com 'sudo rm -f /srv/app/app-image.tar.gz.part'"
+        );
+
+        let local: Target =
+            serde_yaml::from_str("method: local\nhost: localhost\ndir: /tmp/app\n").unwrap();
+        assert_eq!(
+            format_manual_command(&local, "localhost", "rm -f /tmp/app/file"),
+            "rm -f /tmp/app/file"
         );
     }
 }

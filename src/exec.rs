@@ -191,7 +191,31 @@ impl<W: Write> EventSink for NdjsonSink<W> {
     }
 }
 
-type Undo = (String, String, Target, String);
+struct Undo {
+    label: String,
+    command: String,
+    /// Concise remote command printed to the operator if rollback still fails.
+    /// Falls back to `command` when `None`.
+    manual_command: Option<String>,
+    target: Target,
+    host: String,
+}
+
+fn step_unwind_cleanup(step: &PlannedStep, target: &Target) -> Option<String> {
+    if let Some(cmd) = &step.unwind_cleanup {
+        return Some(cmd.clone());
+    }
+    if let StepKind::ShipTarball { dest, .. } = &step.kind {
+        let sudo = if target.uses_sudo() { "sudo " } else { "" };
+        let part = crate::tarball_ship::part_path(dest);
+        return Some(format!(
+            "{sudo}rm -f {} {}",
+            crate::remote::quote_if_needed(&part),
+            crate::remote::quote_if_needed(dest),
+        ));
+    }
+    None
+}
 
 /// SSH arguments for step execution. Non-interactive runs (`--yes` / `--json`)
 /// force `BatchMode=yes` so SSH never hangs on a password or host-key prompt.
@@ -264,11 +288,52 @@ fn run_ssh_captured(
     if target.is_local() {
         return Ok(Command::new("sh").arg("-c").arg(command).output()?);
     }
+    let mut args = ssh_args_for_run(target, non_interactive);
+    if !args
+        .iter()
+        .any(|a| a.to_ascii_lowercase().starts_with("connecttimeout="))
+    {
+        args.push("-o".into());
+        args.push("ConnectTimeout=10".into());
+    }
     Ok(Command::new("ssh")
-        .args(ssh_args_for_run(target, non_interactive))
+        .args(args)
         .arg(format!("{}@{host}", target.ssh.user))
         .arg(command)
         .output()?)
+}
+
+fn run_ssh_captured_with_retry(
+    target: &Target,
+    host: &str,
+    command: &str,
+    non_interactive: bool,
+    delays: &[std::time::Duration],
+    interrupts_before: usize,
+) -> Result<std::process::Output> {
+    let total = delays.len() + 1;
+    let mut attempt = 0usize;
+    loop {
+        let out = run_ssh_captured(target, host, command, non_interactive)?;
+        if out.status.success()
+            || interrupt::count() > interrupts_before
+            || attempt >= delays.len()
+            || !crate::remote::is_ssh_connection_error(target, &out)
+        {
+            return Ok(out);
+        }
+        let delay = delays[attempt];
+        attempt += 1;
+        eprintln!(
+            "  ↻ rollback connection failed ({}), retrying in {} (attempt {}/{total})…",
+            crate::remote::ssh_error_summary(&out),
+            crate::remote::format_delay(delay),
+            attempt + 1
+        );
+        if !interrupt::nap(delay, || interrupt::count() > interrupts_before) {
+            return Ok(out);
+        }
+    }
 }
 
 /// Run a remote step. With `method: local` the "remote" is this machine, so the
@@ -632,16 +697,24 @@ fn unwind(
         return unwound;
     }
     let before = interrupt::count();
+    let delays = crate::remote::rollback_retry_delays();
     if !json_mode {
         println!("\n↩ rolling back {} step(s)…", pending.len());
     }
     sink.rollback_started(pending.len(), trigger_step);
-    for (label, undo, target, host) in pending.into_iter().rev() {
-        let label = scrub(&label);
+    for undo in pending.into_iter().rev() {
+        let label = scrub(&undo.label);
         if !json_mode {
             println!("  undo: {label}");
         }
-        let result = run_ssh_captured(&target, &host, &undo, non_interactive);
+        let result = run_ssh_captured_with_retry(
+            &undo.target,
+            &undo.host,
+            &undo.command,
+            non_interactive,
+            &delays,
+            before,
+        );
         if interrupt::count() > before {
             eprintln!(
                 "\n✗ rollback abandoned during: {label} — `deliver status` says where each service stands."
@@ -649,6 +722,11 @@ fn unwind(
             unwound.abandoned = true;
             return unwound;
         }
+        let manual = crate::remote::format_manual_command(
+            &undo.target,
+            &undo.host,
+            undo.manual_command.as_deref().unwrap_or(&undo.command),
+        );
         match result {
             Ok(out) => {
                 let ok = out.status.success();
@@ -657,7 +735,8 @@ fn unwind(
                     unwound.done += 1;
                 } else {
                     unwound.failed += 1;
-                    eprintln!("  ✗ rollback failed for: {label} — resolve by hand");
+                    eprintln!("  ✗ rollback failed for: {label}");
+                    eprintln!("    run by hand: {manual}");
                 }
                 let step_outcome = RollbackStepOutcome {
                     label,
@@ -672,6 +751,7 @@ fn unwind(
                 let msg = scrub(&e.to_string());
                 unwound.failed += 1;
                 eprintln!("  ✗ rollback error for {label}: {msg}");
+                eprintln!("    run by hand: {manual}");
                 let step_outcome = RollbackStepOutcome {
                     label,
                     ok: false,
@@ -807,12 +887,40 @@ pub fn execute_with_options(
             });
             if result.ok {
                 if let Some(undo) = &step.rollback {
-                    undoable.push((label.clone(), undo.clone(), target.clone(), sp.host.clone()));
+                    undoable.push(Undo {
+                        label: label.clone(),
+                        command: undo.clone(),
+                        manual_command: step.rollback_hint.clone(),
+                        target: target.clone(),
+                        host: sp.host.clone(),
+                    });
                 }
+            } else if let Some(cleanup_cmd) = step_unwind_cleanup(step, target) {
+                // The upload step itself failed (or was interrupted) and may
+                // have left a partial file on the target — clean it up as part
+                // of rollback.
+                undoable.push(Undo {
+                    label: format!("clean up partial upload ({label})"),
+                    command: cleanup_cmd,
+                    manual_command: None,
+                    target: target.clone(),
+                    host: sp.host.clone(),
+                });
             }
             // Whether the step finished or died with the keypress, the
             // operator asked to stop: everything that did change is undone.
             if interrupted() {
+                if result.ok {
+                    if let Some(cleanup_cmd) = step_unwind_cleanup(step, target) {
+                        undoable.push(Undo {
+                            label: format!("clean up partial upload ({label})"),
+                            command: cleanup_cmd,
+                            manual_command: None,
+                            target: target.clone(),
+                            host: sp.host.clone(),
+                        });
+                    }
+                }
                 return Ok(interrupted_at(
                     &label,
                     undoable,
@@ -1070,6 +1178,8 @@ pub fn rollback(plan: &[ServicePlan], targets: &BTreeMap<String, Target>) -> Res
         return Ok(false);
     }
 
+    let delays = crate::remote::rollback_retry_delays();
+    let before = interrupt::count();
     let mut all_ok = true;
     for (sp, step) in reversible.into_iter().rev() {
         let target = &targets[&sp.target];
@@ -1081,11 +1191,28 @@ pub fn rollback(plan: &[ServicePlan], targets: &BTreeMap<String, Target>) -> Res
             sp.host,
             scrub(&step.label)
         );
-        match run_ssh(target, &sp.host, undo) {
-            Ok(true) => {}
-            _ => {
+        let manual = crate::remote::format_manual_command(
+            target,
+            &sp.host,
+            step.rollback_hint.as_deref().unwrap_or(undo),
+        );
+        match run_ssh_captured_with_retry(target, &sp.host, undo, false, &delays, before) {
+            Ok(out) => {
+                let (_, _) = parse_rollback_output(&out, false);
+                if !out.status.success() {
+                    all_ok = false;
+                    eprintln!("  ✗ rollback failed for {}", sp.service);
+                    eprintln!("    run by hand: {manual}");
+                }
+            }
+            Err(e) => {
                 all_ok = false;
-                eprintln!("  ✗ rollback failed for {}", sp.service);
+                eprintln!(
+                    "  ✗ rollback error for {}: {}",
+                    sp.service,
+                    scrub(&e.to_string())
+                );
+                eprintln!("    run by hand: {manual}");
             }
         }
     }
@@ -1233,6 +1360,33 @@ mod tests {
         assert!(execute(&plan, &targets, true, None).unwrap().ok);
         // …while a real run starts from zero.
         assert!(execute(&plan, &targets, false, None).unwrap().ok);
+    }
+
+    #[test]
+    fn failed_upload_cleans_up_partial_upload_during_rollback() {
+        let _turn = interrupt::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("partial-upload-cleanup");
+        let partial = dir.join("app-image.tar.gz.part");
+        let final_tar = dir.join("app-image.tar.gz");
+        std::fs::write(&partial, b"partial-127mb-bytes").unwrap();
+
+        // Upload step itself fails, leaving a `.part` file on the target.
+        let (plan, targets) = local_plan(vec![PlannedStep::command("ship image", "false")
+            .with_unwind_cleanup(format!(
+                "rm -f {} {}",
+                crate::remote::quote_if_needed(&partial.to_string_lossy()),
+                crate::remote::quote_if_needed(&final_tar.to_string_lossy()),
+            ))]);
+        let outcome = execute(&plan, &targets, false, None).unwrap();
+        assert!(!outcome.ok);
+        assert_eq!(outcome.rolled_back, 1);
+        assert_eq!(outcome.rollback_failed, 0);
+        assert!(
+            !partial.exists(),
+            "partial upload must be removed during rollback when upload step fails"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

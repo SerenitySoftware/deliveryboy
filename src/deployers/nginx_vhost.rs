@@ -741,12 +741,22 @@ fn install_step(
          {sudo}nginx -t; {sudo}systemctl reload nginx; \
          echo \"restored previous vhost {site}\""
     );
+    let manual_undo = format!(
+        "if [ -f {prev} ]; then {sudo}cp {prev} {avail} && {sudo}ln -sf {avail} {en}; \
+         elif [ -e {prev_abs} ]; then {sudo}rm -f {avail} {en}; fi && \
+         {sudo}nginx -t && {sudo}systemctl reload nginx",
+        prev = crate::remote::quote_if_needed(&previous),
+        prev_abs = crate::remote::quote_if_needed(&format!("{previous}.absent")),
+        avail = crate::remote::quote_if_needed(&available),
+        en = crate::remote::quote_if_needed(&enabled),
+    );
     let holder = format!("{root} {site}");
     let mut step = PlannedStep::ssh(
         format!("install vhost {site} (validate + rollback on failure)"),
         with_nginx_lock(&script, sudo, &holder),
     )
     .with_rollback(with_nginx_lock(&undo, sudo, &holder))
+    .with_rollback_hint(manual_undo)
     .needs_remote(&["nginx", "systemctl"]);
     step.ingress_state = Some(IngressState {
         conf_path: available.clone(),

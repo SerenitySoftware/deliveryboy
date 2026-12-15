@@ -141,10 +141,18 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
         format!("ensure {landing}"),
         format!("{sudo}mkdir -p {landing}"),
     ));
-    steps.push(PlannedStep::command(
+    let mut ship_step = PlannedStep::command(
         format!("ship {src} → {}:{landing}/", ctx.dest_label()),
         ctx.copy(&src, &landing),
-    ));
+    );
+    if unpack {
+        let remote_archive = format!("{landing}/{name}");
+        ship_step = ship_step.with_unwind_cleanup(format!(
+            "{sudo}rm -f {}",
+            crate::remote::quote_if_needed(&remote_archive)
+        ));
+    }
+    steps.push(ship_step);
 
     if !unpack {
         return Ok(steps); // plain file ship
