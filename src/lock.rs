@@ -42,9 +42,14 @@
 //! the same convention `files.rs` already uses for `<root>.releases`.
 
 use crate::config::Target;
+use crate::interrupt;
 use crate::plan::ServicePlan;
-use crate::remote::{capture, nonce, shell_quote};
+use crate::remote::{
+    capture, capture_output, format_delay, format_manual_command, is_ssh_connection_error, nonce,
+    quote_if_needed, rollback_retry_delays, shell_quote, ssh_error_summary,
+};
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 /// Who is asking for the lock — recorded on the target so the next run can name
 /// them rather than printing "locked" and leaving the operator to guess.
@@ -125,13 +130,21 @@ impl Holder {
         h
     }
 
-    fn describe_owner(&self) -> String {
+    pub(crate) fn describe_owner(&self) -> String {
         match (self.owner.as_str(), self.pid.as_str()) {
             ("", "") => "an unidentified run".into(),
             ("", pid) => format!("pid {pid}"),
             (owner, "") => owner.into(),
             (owner, pid) => format!("{owner} (pid {pid})"),
         }
+    }
+
+    /// Hostname part of `owner` (`user@host`), when present.
+    pub fn host_part(&self) -> Option<&str> {
+        self.owner
+            .rsplit_once('@')
+            .map(|(_, host)| host.trim())
+            .filter(|host| !host.is_empty())
     }
 }
 
@@ -355,6 +368,7 @@ impl Guard {
             return;
         }
         self.released = true;
+        let delays = rollback_retry_delays();
         for held in std::mem::take(&mut self.held) {
             let Held {
                 target,
@@ -363,18 +377,17 @@ impl Guard {
                 lost,
                 ..
             } = held;
-            let marker = nonce();
-            let script = release_script(&dir, &self.deploy, sudo_for(&target), &marker);
-            let answer = match capture(&target, &host, &script) {
-                Ok(out) => parse_ownership(&out, &marker),
-                Err(_) => Ownership::Unknown,
-            };
+            let answer = release_with_retry(&target, &host, &dir, &self.deploy, &delays);
             match answer {
                 Ownership::Ours => {}
-                Ownership::Unknown => crate::ui::note(format!(
-                    "could not release the deploy lock at {host}:{dir} — \
-                     remove it by hand, or wait for it to go stale."
-                )),
+                Ownership::Unknown => {
+                    let manual = manual_remove_command(&target, &host, &dir);
+                    crate::ui::note(format!(
+                        "could not release the deploy lock at {host}:{dir} — \
+                         remove it by hand, run `deliver unlock` once SSH is back, \
+                         or wait for it to go stale:\n  {manual}"
+                    ));
+                }
                 // Not ours any more. Say so once: the refresh may already have.
                 other => {
                     if !lost.get() {
@@ -382,6 +395,62 @@ impl Guard {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Exact command an operator can run by hand to remove a stuck lock dir.
+pub fn manual_remove_command(target: &Target, host: &str, dir: &str) -> String {
+    let sudo = sudo_for(target);
+    let owner = format!("{dir}/owner");
+    let remote = format!(
+        "{sudo}rm -f {} && {sudo}rmdir {}",
+        quote_if_needed(&owner),
+        quote_if_needed(dir),
+    );
+    format_manual_command(target, host, &remote)
+}
+
+/// Try to release a single lock, retrying with backoff only on transient SSH
+/// connection errors.
+fn release_with_retry(
+    target: &Target,
+    host: &str,
+    dir: &str,
+    deploy: &str,
+    delays: &[Duration],
+) -> Ownership {
+    let before = interrupt::count();
+    let total = delays.len() + 1;
+    let mut attempt = 0usize;
+    loop {
+        let marker = nonce();
+        let script = release_script(dir, deploy, sudo_for(target), &marker);
+        let out = match capture_output(target, host, &script) {
+            Ok(out) => out,
+            Err(_) => return Ownership::Unknown,
+        };
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let answer = parse_ownership(&stdout, &marker);
+        if answer != Ownership::Unknown {
+            return answer;
+        }
+        if interrupt::count() > before
+            || attempt >= delays.len()
+            || !is_ssh_connection_error(target, &out)
+        {
+            return Ownership::Unknown;
+        }
+        let delay = delays[attempt];
+        attempt += 1;
+        eprintln!(
+            "  ↻ lock release connection failed ({}), retrying in {} (attempt {}/{total})…",
+            ssh_error_summary(&out),
+            format_delay(delay),
+            attempt + 1
+        );
+        if !interrupt::nap(delay, || interrupt::count() > before) {
+            return Ownership::Unknown;
         }
     }
 }
@@ -646,6 +715,267 @@ pub fn acquire(
         }
     }
     Taken::Held(guard)
+}
+
+/// What the target reported when `deliver unlock` inspected its lock directory.
+#[derive(Debug, PartialEq)]
+enum InspectAnswer {
+    Gone,
+    Held(Holder),
+    Unknown(String),
+}
+
+fn inspect_script(dir: &str, sudo: &str, marker: &str) -> String {
+    format!(
+        "L={l}; N={n}\n\
+         if [ ! -d \"$L\" ]; then printf '%s GONE\\n' \"$N\"; exit 0; fi\n\
+         printf '%s HELD\\n' \"$N\"\n\
+         {sudo}cat \"$L/owner\" 2>/dev/null || true\n\
+         printf '%s END\\n' \"$N\"\n",
+        l = shell_quote(dir),
+        n = shell_quote(marker),
+    )
+}
+
+fn parse_inspect(output: &str, marker: &str) -> InspectAnswer {
+    if output
+        .lines()
+        .any(|line| line.trim() == format!("{marker} GONE"))
+    {
+        return InspectAnswer::Gone;
+    }
+    let held = format!("{marker} HELD");
+    let Some(start) = output.find(&held) else {
+        return InspectAnswer::Unknown("the target gave no answer".into());
+    };
+    let body = &output[start + held.len()..];
+    let body = body.split(&format!("{marker} END")).next().unwrap_or("");
+    InspectAnswer::Held(Holder::parse(body))
+}
+
+/// Whether a local process with `pid` is still running as `deliver`.
+///
+/// Only called after verifying the lock's owner file names this machine.
+fn is_local_pid_running(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(out) = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .output()
+        else {
+            return true;
+        };
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+            // EPERM means a live process exists (owned by another user).
+            return stderr.contains("operation not permitted");
+        }
+        // The PID exists. Verify whether it is still a `deliver` process rather
+        // than an unrelated process that recycled the PID.
+        let Ok(ps) = std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "comm="])
+            .output()
+        else {
+            return true;
+        };
+        if !ps.status.success() {
+            return true;
+        }
+        let comm = String::from_utf8_lossy(&ps.stdout).trim().to_string();
+        if comm.is_empty() {
+            return true;
+        }
+        comm.contains("deliver")
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// Outcome of `deliver unlock` for one `(target, host)` pair.
+#[derive(Debug, PartialEq)]
+pub enum UnlockOutcome {
+    NotLocked {
+        target: String,
+        host: String,
+        dir: String,
+    },
+    Unlocked {
+        target: String,
+        host: String,
+        dir: String,
+        deploy: String,
+        pid: u32,
+    },
+    RefusedOtherMachine {
+        target: String,
+        host: String,
+        dir: String,
+        holder: Holder,
+        this_host: String,
+    },
+    RefusedRunning {
+        target: String,
+        host: String,
+        dir: String,
+        holder: Holder,
+    },
+    RefusedUnverified {
+        target: String,
+        host: String,
+        dir: String,
+        reason: String,
+    },
+    Failed {
+        target: String,
+        host: String,
+        dir: String,
+        reason: String,
+        manual_command: String,
+    },
+}
+
+/// Safely remove a deploy lock on `target`/`host` only when its owner file
+/// matches this machine and its recorded deploy process is no longer running.
+pub fn unlock_target(target_name: &str, target: &Target, host: &str) -> UnlockOutcome {
+    unlock_target_with(
+        target_name,
+        target,
+        host,
+        &local_host(),
+        is_local_pid_running,
+    )
+}
+
+fn unlock_target_with(
+    target_name: &str,
+    target: &Target,
+    host: &str,
+    this_host: &str,
+    pid_is_running: impl Fn(u32) -> bool,
+) -> UnlockOutcome {
+    let dir = target.lock_dir();
+    let manual = manual_remove_command(target, host, &dir);
+    let marker = nonce();
+    let script = inspect_script(&dir, sudo_for(target), &marker);
+    let inspect = match capture_output(target, host, &script) {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            match parse_inspect(&stdout, &marker) {
+                InspectAnswer::Unknown(_) if !out.status.success() => {
+                    InspectAnswer::Unknown(ssh_error_summary(&out))
+                }
+                other => other,
+            }
+        }
+        Err(e) => InspectAnswer::Unknown(e.to_string()),
+    };
+
+    let holder = match inspect {
+        InspectAnswer::Gone => {
+            return UnlockOutcome::NotLocked {
+                target: target_name.to_string(),
+                host: host.to_string(),
+                dir,
+            };
+        }
+        InspectAnswer::Unknown(reason) => {
+            return UnlockOutcome::Failed {
+                target: target_name.to_string(),
+                host: host.to_string(),
+                dir,
+                reason,
+                manual_command: manual,
+            };
+        }
+        InspectAnswer::Held(holder) => holder,
+    };
+
+    if this_host.is_empty() || this_host == "unknown" {
+        return UnlockOutcome::RefusedUnverified {
+            target: target_name.to_string(),
+            host: host.to_string(),
+            dir,
+            reason: "could not determine this machine's hostname".into(),
+        };
+    }
+    if holder.host_part() != Some(this_host) {
+        return UnlockOutcome::RefusedOtherMachine {
+            target: target_name.to_string(),
+            host: host.to_string(),
+            dir,
+            holder,
+            this_host: this_host.to_string(),
+        };
+    }
+    if holder.deploy.is_empty() {
+        return UnlockOutcome::RefusedUnverified {
+            target: target_name.to_string(),
+            host: host.to_string(),
+            dir,
+            reason: "lock owner file has no deploy id — cannot verify ownership".into(),
+        };
+    }
+    let Ok(pid) = holder.pid.parse::<u32>() else {
+        return UnlockOutcome::RefusedUnverified {
+            target: target_name.to_string(),
+            host: host.to_string(),
+            dir,
+            reason: "lock owner file has no valid pid — cannot verify whether it is still running"
+                .into(),
+        };
+    };
+    if pid_is_running(pid) {
+        return UnlockOutcome::RefusedRunning {
+            target: target_name.to_string(),
+            host: host.to_string(),
+            dir,
+            holder,
+        };
+    }
+
+    // Condition removal on the exact deploy id we verified, so a concurrent
+    // takeover between inspect and remove is never touched.
+    let rel_marker = nonce();
+    let rel_script = release_script(&dir, &holder.deploy, sudo_for(target), &rel_marker);
+    match capture_output(target, host, &rel_script) {
+        Ok(out) => match parse_ownership(&String::from_utf8_lossy(&out.stdout), &rel_marker) {
+            Ownership::Ours => UnlockOutcome::Unlocked {
+                target: target_name.to_string(),
+                host: host.to_string(),
+                dir,
+                deploy: holder.deploy,
+                pid,
+            },
+            Ownership::Gone => UnlockOutcome::NotLocked {
+                target: target_name.to_string(),
+                host: host.to_string(),
+                dir,
+            },
+            Ownership::Other(other_id) => UnlockOutcome::RefusedUnverified {
+                target: target_name.to_string(),
+                host: host.to_string(),
+                dir,
+                reason: format!("lock was taken over by deploy {other_id} while unlocking"),
+            },
+            Ownership::Unknown => UnlockOutcome::Failed {
+                target: target_name.to_string(),
+                host: host.to_string(),
+                dir,
+                reason: ssh_error_summary(&out),
+                manual_command: manual,
+            },
+        },
+        Err(e) => UnlockOutcome::Failed {
+            target: target_name.to_string(),
+            host: host.to_string(),
+            dir,
+            reason: e.to_string(),
+            manual_command: manual,
+        },
+    }
 }
 
 #[cfg(test)]
@@ -987,5 +1317,105 @@ mod tests {
                 ("box".to_string(), "b".to_string())
             ]
         );
+    }
+
+    #[test]
+    fn manual_remove_command_names_exact_owner_and_lock_dir() {
+        let target: Target = serde_yaml::from_str(
+            "method: ssh\nhost: app.example.com\ndir: /var/universal/demo\nsudo: true\nssh:\n  user: deploy\n",
+        )
+        .unwrap();
+        let cmd = manual_remove_command(&target, "app.example.com", &target.lock_dir());
+        assert_eq!(
+            cmd,
+            "ssh deploy@app.example.com 'sudo rm -f /var/universal/demo.deliver-lock/owner && sudo rmdir /var/universal/demo.deliver-lock'"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlock_removes_lock_only_for_matching_machine_and_stopped_deploy() {
+        let base = std::env::temp_dir().join(format!("deliver-unlock-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let app_dir = base.join("demo");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        let target: Target = serde_yaml::from_str(&format!(
+            "method: local\nhost: localhost\ndir: {:?}\nsudo: false\n",
+            app_dir.to_string_lossy()
+        ))
+        .unwrap();
+        let lock_dir = std::path::PathBuf::from(target.lock_dir());
+
+        // 1. No lock present -> NotLocked
+        assert_eq!(
+            unlock_target_with("local", &target, "localhost", "workstation", |_| false),
+            UnlockOutcome::NotLocked {
+                target: "local".into(),
+                host: "localhost".into(),
+                dir: target.lock_dir(),
+            }
+        );
+
+        // 2. Lock owned by another machine -> RefusedOtherMachine
+        std::fs::create_dir_all(&lock_dir).unwrap();
+        std::fs::write(
+            lock_dir.join("owner"),
+            "owner=alice@other-box\npid=4242\ndeploy=20261215-abc1234\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            unlock_target_with("local", &target, "localhost", "workstation", |_| false),
+            UnlockOutcome::RefusedOtherMachine { .. }
+        ));
+        assert!(lock_dir.exists(), "foreign lock must not be removed");
+
+        // 3. Lock owned by this machine, but deploy pid is still running -> RefusedRunning
+        std::fs::write(
+            lock_dir.join("owner"),
+            "owner=alice@workstation\npid=4242\ndeploy=20261215-abc1234\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            unlock_target_with("local", &target, "localhost", "workstation", |pid| {
+                pid == 4242
+            }),
+            UnlockOutcome::RefusedRunning { .. }
+        ));
+        assert!(lock_dir.exists(), "live lock must not be removed");
+
+        // 4. Lock owned by this machine without deploy id -> RefusedUnverified
+        std::fs::write(
+            lock_dir.join("owner"),
+            "owner=alice@workstation\npid=4242\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            unlock_target_with("local", &target, "localhost", "workstation", |_| false),
+            UnlockOutcome::RefusedUnverified { .. }
+        ));
+        assert!(lock_dir.exists(), "unverified lock must not be removed");
+
+        // 5. Lock owned by this machine and pid is NOT running -> Unlocked
+        std::fs::write(
+            lock_dir.join("owner"),
+            "owner=alice@workstation\npid=4242\ndeploy=20261215-abc1234\n",
+        )
+        .unwrap();
+        assert_eq!(
+            unlock_target_with("local", &target, "localhost", "workstation", |_| false),
+            UnlockOutcome::Unlocked {
+                target: "local".into(),
+                host: "localhost".into(),
+                dir: target.lock_dir(),
+                deploy: "20261215-abc1234".into(),
+                pid: 4242,
+            }
+        );
+        assert!(
+            !lock_dir.exists(),
+            "stale lock from this machine must be removed"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

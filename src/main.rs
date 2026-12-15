@@ -286,6 +286,11 @@ enum Commands {
         #[command(subcommand)]
         action: FleetAction,
     },
+    /// Remove a stale deploy lock left behind by this machine
+    Unlock {
+        #[arg(long, add = ArgValueCompleter::new(completions::services))]
+        service: Vec<String>,
+    },
     /// Remove this app's build artifacts from the system temp dir
     Clean,
     /// Schema-check .deliver.yml
@@ -434,6 +439,7 @@ fn run(cli: &Cli) -> Result<i32> {
             action,
         ),
         Commands::Secrets { action } => cmd_secrets(args, action),
+        Commands::Unlock { service } => cmd_unlock(args, service),
         Commands::Clean => cmd_clean(args),
         Commands::Validate => cmd_validate(args),
         Commands::Schema => {
@@ -1092,6 +1098,127 @@ impl Drop for Prune {
     fn drop(&mut self) {
         source::prune(&self.0);
     }
+}
+
+/// Remove a deploy lock left behind by this machine, only when its owner file
+/// matches this machine and its recorded deploy pid is no longer running.
+fn cmd_unlock(explicit: ConfigArgs<'_>, only: &[String]) -> Result<i32> {
+    ui::banner();
+    let (config, _path) = load_announced(explicit)?;
+    ui::phase("Deploy lock");
+
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let push_target = |pairs: &mut Vec<(String, String)>, target_name: &str| {
+        if let Some(target) = config.targets.get(target_name) {
+            for host in target.hosts() {
+                let pair = (target_name.to_string(), host.clone());
+                if !pairs.contains(&pair) {
+                    pairs.push(pair);
+                }
+            }
+        }
+    };
+
+    if !only.is_empty() {
+        for name in only {
+            let Some(svc) = config.services.get(name) else {
+                anyhow::bail!("unknown service '{name}'");
+            };
+            let target_name = svc
+                .target
+                .as_deref()
+                .or(config.defaults.target.as_deref())
+                .ok_or_else(|| anyhow::anyhow!("service '{name}' has no target"))?;
+            push_target(&mut pairs, target_name);
+        }
+    } else {
+        for svc in config.services.values().filter(|s| s.enabled) {
+            if let Some(target_name) = svc.target.as_deref().or(config.defaults.target.as_deref()) {
+                push_target(&mut pairs, target_name);
+            }
+        }
+        if pairs.is_empty() {
+            for target_name in config.targets.keys() {
+                push_target(&mut pairs, target_name);
+            }
+        }
+    }
+
+    let mut problems = 0usize;
+    for (target_name, host) in &pairs {
+        let Some(target) = config.targets.get(target_name) else {
+            continue;
+        };
+        match lock::unlock_target(target_name, target, host) {
+            lock::UnlockOutcome::NotLocked {
+                target, host, dir, ..
+            } => {
+                ui::ok(format!("{target} [{host}]: no deploy lock at {dir}"));
+            }
+            lock::UnlockOutcome::Unlocked {
+                target,
+                host,
+                dir,
+                deploy,
+                pid,
+            } => {
+                ui::ok(format!(
+                    "{target} [{host}]: unlocked {dir} (was deploy {deploy}, pid {pid})"
+                ));
+            }
+            lock::UnlockOutcome::RefusedOtherMachine {
+                target,
+                host,
+                dir,
+                holder,
+                this_host,
+            } => {
+                problems += 1;
+                ui::fail(format!(
+                    "{target} [{host}]: refusing to unlock {dir} — held by {}, not this machine ({this_host})",
+                    holder.describe_owner()
+                ));
+            }
+            lock::UnlockOutcome::RefusedRunning {
+                target,
+                host,
+                dir,
+                holder,
+            } => {
+                problems += 1;
+                ui::fail(format!(
+                    "{target} [{host}]: refusing to unlock {dir} — deploy {} (pid {}) is still running on this machine",
+                    holder.deploy, holder.pid
+                ));
+            }
+            lock::UnlockOutcome::RefusedUnverified {
+                target,
+                host,
+                dir,
+                reason,
+            } => {
+                problems += 1;
+                ui::fail(format!(
+                    "{target} [{host}]: refusing to unlock {dir} — {reason}"
+                ));
+            }
+            lock::UnlockOutcome::Failed {
+                target,
+                host,
+                dir,
+                reason,
+                manual_command,
+            } => {
+                problems += 1;
+                ui::fail(format!(
+                    "{target} [{host}]: could not unlock {dir} — {reason}"
+                ));
+                ui::detail(format!("  run by hand: {manual_command}"));
+            }
+        }
+    }
+
+    Ok(if problems == 0 { 0 } else { 1 })
 }
 
 /// Remove the local work directory. Deploys clean up after themselves on
@@ -2198,12 +2325,12 @@ fn cmd_deploy(
             // target may still be on the release that just failed.
             if outcome.rolled_back > 0 {
                 ui::note(format!(
-                    "rolled back {} step(s), but rollback FAILED for {} step(s) — resolve by hand; `deliver status` says where each service stands.",
+                    "rolled back {} step(s), but rollback FAILED for {} step(s) — run the commands printed above by hand; `deliver status` says where each service stands.",
                     outcome.rolled_back, outcome.rollback_failed
                 ));
             } else {
                 ui::note(format!(
-                    "rollback FAILED for {} step(s) — resolve by hand; `deliver status` says where each service stands.",
+                    "rollback FAILED for {} step(s) — run the commands printed above by hand; `deliver status` says where each service stands.",
                     outcome.rollback_failed
                 ));
             }

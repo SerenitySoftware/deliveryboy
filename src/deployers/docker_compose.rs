@@ -1006,6 +1006,7 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
             "tarball" => {
                 let tar = format!("{}/{}-image.tar.gz", ctx.work_dir(), ctx.app);
                 let remote_tar = format!("{root}/{}-image.tar.gz", ctx.app);
+                let remote_part = crate::tarball_ship::part_path(&remote_tar);
                 steps.push(PlannedStep::command(
                     format!("save {tag} → tarball"),
                     format!(
@@ -1013,12 +1014,19 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
                         shipped_tags.join(" ")
                     ),
                 ));
-                steps.push(PlannedStep::ship_tarball(
-                    format!("ship image → {}", ctx.dest_label()),
-                    tar.clone(),
-                    remote_tar.clone(),
-                    ctx.target.is_local(),
-                ));
+                steps.push(
+                    PlannedStep::ship_tarball(
+                        format!("ship image → {}", ctx.dest_label()),
+                        tar.clone(),
+                        remote_tar.clone(),
+                        ctx.target.is_local(),
+                    )
+                    .with_unwind_cleanup(format!(
+                        "{sudo}rm -f {} {}",
+                        crate::remote::quote_if_needed(&remote_part),
+                        crate::remote::quote_if_needed(&remote_tar),
+                    )),
+                );
                 if !mark_before_build {
                     steps.push(mark_rollback());
                 }

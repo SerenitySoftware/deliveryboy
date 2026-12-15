@@ -28,6 +28,8 @@ pub fn compile(check: &Value, ctx: &PlanContext) -> Result<PlannedStep> {
                     .unwrap_or(false),
             },
             rollback: None,
+            rollback_hint: None,
+            unwind_cleanup: None,
             cleanup: false,
             secret: false,
             upload_lock: false,

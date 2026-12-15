@@ -272,6 +272,16 @@ pub struct PlannedStep {
     /// step fails, so a failed deploy doesn't leave a half-changed target.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rollback: Option<String>,
+    /// Concise remote command printed to the operator if `rollback` fails even
+    /// after retries. Falls back to `rollback` when absent.
+    #[serde(skip_serializing)]
+    pub rollback_hint: Option<String>,
+    /// Remote cleanup command run during automatic rollback if this step fails
+    /// (for example a partial tarball left behind by an interrupted upload) or
+    /// if a later step fails before post-deploy cleanup runs. Not run by manual
+    /// `deliver rollback`.
+    #[serde(skip_serializing)]
+    pub unwind_cleanup: Option<String>,
     /// True when the step handles secret values, so plan/dry-run print a
     /// placeholder instead of its contents.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -334,6 +344,8 @@ impl PlannedStep {
                 cwd: None,
             },
             rollback: None,
+            rollback_hint: None,
+            unwind_cleanup: None,
             cleanup: false,
             secret: false,
             upload_lock: false,
@@ -359,6 +371,8 @@ impl PlannedStep {
                 cwd: Some(cwd.into()),
             },
             rollback: None,
+            rollback_hint: None,
+            unwind_cleanup: None,
             cleanup: false,
             secret: false,
             upload_lock: false,
@@ -379,6 +393,8 @@ impl PlannedStep {
                 command: command.into(),
             },
             rollback: None,
+            rollback_hint: None,
+            unwind_cleanup: None,
             cleanup: false,
             secret: false,
             upload_lock: false,
@@ -408,6 +424,8 @@ impl PlannedStep {
                 content: content.into(),
             },
             rollback: None,
+            rollback_hint: None,
+            unwind_cleanup: None,
             cleanup: false,
             secret: true,
             upload_lock: false,
@@ -430,6 +448,8 @@ impl PlannedStep {
             label: label.into(),
             kind: StepKind::ShipImage { tags, sudo },
             rollback: None,
+            rollback_hint: None,
+            unwind_cleanup: None,
             cleanup: false,
             secret: false,
             upload_lock: true,
@@ -465,6 +485,8 @@ impl PlannedStep {
                 dest: dest.into(),
             },
             rollback: None,
+            rollback_hint: None,
+            unwind_cleanup: None,
             cleanup: false,
             secret: false,
             upload_lock: true,
@@ -510,6 +532,8 @@ impl PlannedStep {
                 follow_redirects: false,
             },
             rollback: None,
+            rollback_hint: None,
+            unwind_cleanup: None,
             cleanup: false,
             secret: false,
             upload_lock: false,
@@ -537,6 +561,16 @@ impl PlannedStep {
 
     pub fn with_rollback(mut self, rollback: impl Into<String>) -> Self {
         self.rollback = Some(rollback.into());
+        self
+    }
+
+    pub fn with_rollback_hint(mut self, hint: impl Into<String>) -> Self {
+        self.rollback_hint = Some(hint.into());
+        self
+    }
+
+    pub fn with_unwind_cleanup(mut self, cleanup: impl Into<String>) -> Self {
+        self.unwind_cleanup = Some(cleanup.into());
         self
     }
 
