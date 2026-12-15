@@ -1292,6 +1292,21 @@ fn cmd_validate(explicit: ConfigArgs<'_>) -> Result<i32> {
         return Ok(2);
     }
 
+    for shared in config::shared_target_dirs(&config, &path, &root) {
+        let other = shared
+            .other_config
+            .strip_prefix(&root)
+            .unwrap_or(&shared.other_config);
+        ui::warn(format!(
+            "app '{}' and '{}' ({}) both deploy to {} on {} — they share .deliver/history.tsv (filtered by app and service)",
+            config.app,
+            shared.other_app,
+            other.display(),
+            shared.dir,
+            shared.host,
+        ));
+    }
+
     ui::ok("schema and references are valid");
     ui::detail(format!(
         "would deploy as {} · {}",
@@ -2690,6 +2705,8 @@ fn finish_rollback(
                 id,
                 back.to_release.as_deref().unwrap_or("unknown"),
                 back.to_sha.as_deref().unwrap_or("unknown"),
+                &config.app,
+                &back.service,
                 sudo,
             );
             // The release is already back; a history row that did not land

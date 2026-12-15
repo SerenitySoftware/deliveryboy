@@ -20,6 +20,7 @@
 //! With `unpack: false` it's a plain copy of a single file; no releases needed.
 
 use super::{cfg_bool, cfg_str, PlanContext, PlannedStep, ReleaseState};
+use crate::remote::shell_quote;
 use anyhow::{Context, Result};
 use serde_yaml::Value;
 
@@ -253,13 +254,21 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
          else \
            echo 'no previous release recorded — cannot roll back {subdir}' >&2; exit 1; \
          fi",
-        record =
-            crate::rollback::unwind_record_command(&history, &stamp, "basename \"$PREV\"", sudo),
+        record = crate::rollback::unwind_record_command(
+            &history,
+            &stamp,
+            "basename \"$PREV\"",
+            &ctx.app,
+            &ctx.service,
+            sudo,
+        ),
         first = crate::rollback::unwind_record_command(
             &history,
             &stamp,
             &format!("echo {}", crate::rollback::NOTHING_LIVE),
-            sudo
+            &ctx.app,
+            &ctx.service,
+            sudo,
         ),
     );
     steps.push(
@@ -275,13 +284,15 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
     // server. This is the seam the service tier will later ingest.
     let release = ctx.version.release_display();
     let sha = &ctx.version.git.sha;
+    let app_q = shell_quote(&ctx.app);
+    let service_q = shell_quote(&ctx.service);
     steps.push(PlannedStep::ssh(
         format!("record deploy {stamp} (release {release})"),
         format!(
             "set -e; {sudo}mkdir -p {state}/.deliver; \
              N=1; if {sudo}test -f {state}/.deliver/history.tsv; then \
                N=$(( $({sudo}wc -l {state}/.deliver/history.tsv | awk '{{print $1}}') + 1 )); fi; \
-             printf '%s\\t%s\\t%s\\t%s\\t%s\\n' \"$N\" \"{stamp}\" \"{release}\" \"{sha}\" \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" \
+             printf '%s\\t%s\\t%s\\t%s\\t%s\\tdeploy\\t%s\\t%s\\n' \"$N\" \"{stamp}\" \"{release}\" \"{sha}\" \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" {app_q} {service_q} \
                | {sudo}tee -a {state}/.deliver/history.tsv >/dev/null; \
              echo \"deploy #$N · {stamp} · release {release}\""
         ),
@@ -292,6 +303,7 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
         // swapped, rewriting the same marker.
         .with_release_state(ReleaseState {
             history_path: format!("{state}/.deliver/history.tsv"),
+            app: ctx.app.clone(),
             live_path: Some(live.clone()),
             releases_dir: Some(releases.clone()),
             previous_marker: Some(prev_marker.clone()),

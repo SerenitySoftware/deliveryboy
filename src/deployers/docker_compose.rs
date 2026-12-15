@@ -581,13 +581,15 @@ fn record_deploy_step(
     let stamp = &ctx.version.id;
     let root_q = path_arg(root);
     let history_q = path_arg(&format!("{root}/.deliver/history.tsv"));
+    let app_q = shell_quote(&ctx.app);
+    let service_q = shell_quote(&ctx.service);
     PlannedStep::ssh(
         format!("record deploy {stamp} (release {release})"),
         format!(
             "set -e; {sudo}mkdir -p {root_q}/.deliver; \
              N=1; if {sudo}test -f {history_q}; then \
                N=$(( $({sudo}wc -l {history_q} | awk '{{print $1}}') + 1 )); fi; \
-             printf '%s\\t%s\\t%s\\t%s\\t%s\\n' \"$N\" \"{stamp}\" \"{release}\" \"{sha}\" \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" \
+             printf '%s\\t%s\\t%s\\t%s\\t%s\\tdeploy\\t%s\\t%s\\n' \"$N\" \"{stamp}\" \"{release}\" \"{sha}\" \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" {app_q} {service_q} \
                | {sudo}tee -a {history_q} >/dev/null; \
              echo \"deploy #$N · {stamp} · release {release}\""
         ),
@@ -596,6 +598,7 @@ fn record_deploy_step(
     // no retained release directory — the history is the whole record.
     .with_release_state(ReleaseState {
         history_path: format!("{root}/.deliver/history.tsv"),
+        app: ctx.app.clone(),
         live_path: None,
         releases_dir: None,
         previous_marker: None,
@@ -724,15 +727,21 @@ fn compile_remote_checkout(cfg: &Value, ctx: &PlanContext) -> Result<Vec<Planned
         &history,
         deploy_id,
         &format!(
-            "{sudo}awk -F'\\t' -v id={} '$2==id{{print p; exit}} {{p=$2}}' \"$H\"",
-            shell_quote(deploy_id)
+            "{sudo}awk -F'\\t' -v id={id} -v app={app} -v svc={svc} '($7==\"\" || ($7==app && ($8==\"\" || $8==svc))){{if($2==id){{print p; exit}} p=$2}}' \"$H\"",
+            id = shell_quote(deploy_id),
+            app = shell_quote(&ctx.app),
+            svc = shell_quote(&ctx.service),
         ),
+        &ctx.app,
+        &ctx.service,
         sudo,
     );
     let first_record = crate::rollback::unwind_record_command(
         &history,
         deploy_id,
         &format!("echo {}", crate::rollback::NOTHING_LIVE),
+        &ctx.app,
+        &ctx.service,
         sudo,
     );
     steps.push(start.with_rollback(format!(
@@ -1388,9 +1397,13 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
         &history,
         &ctx.version.id,
         &format!(
-            "{sudo}awk -F'\\t' -v id={} '$2==id{{print p; exit}} {{p=$2}}' \"$H\"",
-            shell_quote(&ctx.version.id)
+            "{sudo}awk -F'\\t' -v id={id} -v app={app} -v svc={svc} '($7==\"\" || ($7==app && ($8==\"\" || $8==svc))){{if($2==id){{print p; exit}} p=$2}}' \"$H\"",
+            id = shell_quote(&ctx.version.id),
+            app = shell_quote(&ctx.app),
+            svc = shell_quote(&ctx.service),
         ),
+        &ctx.app,
+        &ctx.service,
         sudo,
     );
     // The undo this deployer owns is the image swap. With nothing shipped there
@@ -1449,6 +1462,8 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
         &history,
         &ctx.version.id,
         &format!("echo {}", crate::rollback::NOTHING_LIVE),
+        &ctx.app,
+        &ctx.service,
         sudo,
     );
     steps.push(start.with_rollback(format!(

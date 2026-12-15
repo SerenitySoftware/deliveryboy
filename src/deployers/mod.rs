@@ -166,6 +166,9 @@ pub struct ComposeProject {
 pub struct ReleaseState {
     /// The append-only TSV of past deploys (`.deliver/history.tsv`).
     pub history_path: String,
+    /// The app (`config.app`) that owns this deploy state, used to filter
+    /// shared `.deliver/history.tsv` files.
+    pub app: String,
     /// The symlink pointing at the live release, for deployers that use the
     /// atomic release layout. `None` for a deployer that has no such layout
     /// (Compose replaces containers in place).
@@ -657,6 +660,7 @@ impl PlannedStep {
 /// Everything a deployer needs to compile, without touching the network.
 pub struct PlanContext {
     pub app: String,
+    pub service: String,
     pub target: Target,
     /// The specific host this plan is for — a target may have several.
     pub host: String,
@@ -863,6 +867,7 @@ pub(crate) mod http_test_support {
             std::fs::create_dir(&root).unwrap();
             let ctx = PlanContext {
                 app: "fixture".into(),
+                service: "fixture-service".into(),
                 target: serde_yaml::from_str("{method: local, dir: /fixture}").unwrap(),
                 host: "127.0.0.1".into(),
                 sudo: false,
