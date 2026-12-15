@@ -25,7 +25,7 @@ archives on the release operator's machine, cross-builds the Windows x86-64 zip
 locally in Docker with MinGW (unsigned and untested on Windows), and uploads all
 archives after pushing the release tag. Each release includes SHA-256 checksums.
 
-The `deliver` CLI collects no telemetry or usage data; it only connects to the targets, tools, and optional Slack webhook you configure in `.deliver.yml`. This site counts page views, copied install commands, and clicks to the CLI source with PostHog. It sets no cookies, stores nothing in your browser, does not record sessions, and discards your IP address.
+The `deliver` CLI collects no telemetry or usage data; it only connects to the targets, tools, and optional Slack webhook you configure in `.deliver.yml`. This site counts page views with PostHog and Fathom, and copied install commands and clicks to the CLI source with PostHog. Neither sets cookies, stores anything in your browser, or keeps your IP address, and nothing records your session.
 
 The planned Homebrew command for macOS and Linux is **not yet available**:
 

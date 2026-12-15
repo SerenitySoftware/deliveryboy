@@ -14,6 +14,11 @@ key = "phc_tTBVe2sfu3dAKDiv6QNmUZbzmFfpZ66AGw4eqcKiKeag"
 host = "https://us.i.posthog.com"
 assets = "https://us-assets.i.posthog.com"
 
+# Fathom page views (production builds only). The site ID is public and ships
+# in page source. Empty site = no script.
+[params.fathom]
+site = "CBSKBKFE"
+
 [markup]
   [markup.highlight]
     noClasses = false
