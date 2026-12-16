@@ -12003,3 +12003,122 @@ services:
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("OK — demo:"));
 }
+
+#[cfg(unix)]
+#[test]
+fn preflight_fails_when_docker_daemon_is_unreachable_before_any_remote_step() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tmpdir("preflight-docker-daemon-down");
+    let live = dir.join("live");
+    let bin = dir.join("bin");
+    let marker = dir.join("remote-ran");
+    std::fs::create_dir_all(&live).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/Dockerfile"), "FROM scratch\n").unwrap();
+    std::fs::write(
+        dir.join("docker-compose.yml"),
+        "services:\n  web:\n    image: demo:latest\n",
+    )
+    .unwrap();
+
+    // Stub `docker`: `info` fails as if the local daemon is stopped, while
+    // `compose version` and `compose config` succeed.
+    let stub = bin.join("docker");
+    std::fs::write(
+        &stub,
+        "#!/bin/sh\n\
+         if [ \"$1\" = info ]; then\n\
+           echo 'ERROR: Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?' >&2\n\
+           exit 1\n\
+         fi\n\
+         exit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    std::fs::write(
+        dir.join(".deliver.yml"),
+        format!(
+            r#"
+version: 1
+app: dockerpreflight
+defaults: {{target: box}}
+targets:
+  box: {{host: localhost, method: local, sudo: false, dir: {live}}}
+services:
+  first:
+    deployer: commands
+    config:
+      steps:
+        - ssh: "touch {marker}"
+  stack:
+    deployer: docker-compose
+    config:
+      files: [docker-compose.yml]
+      image:
+        tag: demo:latest
+        context: src
+"#,
+            live = live.display(),
+            marker = marker.display()
+        ),
+    )
+    .unwrap();
+
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = deliver()
+        .current_dir(&dir)
+        .env("PATH", &path)
+        .args(["deploy", "--yes", "--version", "1.0.0"])
+        .output()
+        .unwrap();
+    let text = output_text(&out);
+    assert_eq!(out.status.code(), Some(2), "{text}");
+    assert!(
+        text.contains("docker daemon is not reachable")
+            && text.contains("Cannot connect to the Docker daemon"),
+        "{text}"
+    );
+    assert!(
+        text.contains("preflight failed — nothing was built, shipped, or changed."),
+        "{text}"
+    );
+    assert!(
+        !marker.exists(),
+        "no deploy step may run when docker preflight fails:\n{text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_block_repeats_failed_step_name_after_rollback() {
+    let (dir, _live, path) = compose_snapshot_repo("failed-step-after-rollback");
+    let (ok, text) = deliver_with_path(&dir, &path, &["deploy", "--version", "1.0.0"]);
+    assert!(ok, "{text}");
+
+    change_release(&dir);
+    commit_all(&dir, "two");
+    std::fs::write(dir.join("fail-health"), "").unwrap();
+
+    let (ok, text) = deliver_with_path(&dir, &path, &["deploy", "--version", "2.0.0"]);
+    assert!(!ok, "health check was meant to fail:\n{text}");
+
+    let failed_block = text
+        .split("▸ Failed")
+        .nth(1)
+        .expect("output must contain a ▸ Failed block");
+    assert!(
+        failed_block.contains("failed step: health check (web)"),
+        "expected failed step name in ▸ Failed block:\n{failed_block}"
+    );
+    assert!(
+        failed_block.contains("rolled back"),
+        "expected rollback summary in ▸ Failed block:\n{failed_block}"
+    );
+}

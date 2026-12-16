@@ -2257,6 +2257,9 @@ fn cmd_deploy(
             if !finalized.ok {
                 finalized.steps = combined_steps;
                 ui::phase("Failed");
+                if let Some(step) = finalized.failed_step.as_deref() {
+                    ui::note(format!("failed step: {step}"));
+                }
                 ui::note(if finalized.interrupted {
                     "the release tag exists, but the after-tag steps were interrupted (Ctrl-C)."
                 } else {
@@ -2312,37 +2315,9 @@ fn cmd_deploy(
         Ok(0)
     } else {
         ui::phase("Failed");
-        if outcome.interrupted {
-            ui::note("interrupted (Ctrl-C) — the release was stopped where it stood.");
+        for line in failure_summary_lines(&outcome, &timer.elapsed()) {
+            ui::note(line);
         }
-        if outcome.abandoned {
-            ui::note(format!(
-                "rollback abandoned after {} step(s) — `deliver status` says where each service stands.",
-                outcome.rolled_back
-            ));
-        } else if outcome.rollback_failed > 0 {
-            // An undo that ran and failed is not "nothing to undo": the
-            // target may still be on the release that just failed.
-            if outcome.rolled_back > 0 {
-                ui::note(format!(
-                    "rolled back {} step(s), but rollback FAILED for {} step(s) — run the commands printed above by hand; `deliver status` says where each service stands.",
-                    outcome.rolled_back, outcome.rollback_failed
-                ));
-            } else {
-                ui::note(format!(
-                    "rollback FAILED for {} step(s) — run the commands printed above by hand; `deliver status` says where each service stands.",
-                    outcome.rollback_failed
-                ));
-            }
-        } else if outcome.rolled_back > 0 {
-            ui::note(format!(
-                "rolled back {} step(s) — the target is back on its previous release.",
-                outcome.rolled_back
-            ));
-        } else {
-            ui::note("no reversible step had run, so nothing needed rolling back.");
-        }
-        ui::note(format!("elapsed {}", timer.elapsed()));
         if !verify_only && !dry_run {
             notifications::send(&config, &root, &v, "failed", outcome.failed_step.as_deref());
         }
@@ -2351,6 +2326,48 @@ fn cmd_deploy(
         }
         Ok(1)
     }
+}
+
+/// Lines printed under `▸ Failed` after a failed deploy and any rollback.
+/// Repeating `failed step: <name>` keeps the real failing step visible even
+/// after noisy rollback output.
+fn failure_summary_lines(outcome: &exec::Outcome, elapsed: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(step) = outcome.failed_step.as_deref() {
+        lines.push(format!("failed step: {step}"));
+    }
+    if outcome.interrupted {
+        lines.push("interrupted (Ctrl-C) — the release was stopped where it stood.".to_string());
+    }
+    if outcome.abandoned {
+        lines.push(format!(
+            "rollback abandoned after {} step(s) — `deliver status` says where each service stands.",
+            outcome.rolled_back
+        ));
+    } else if outcome.rollback_failed > 0 {
+        // An undo that ran and failed is not "nothing to undo": the
+        // target may still be on the release that just failed.
+        if outcome.rolled_back > 0 {
+            lines.push(format!(
+                "rolled back {} step(s), but rollback FAILED for {} step(s) — run the commands printed above by hand; `deliver status` says where each service stands.",
+                outcome.rolled_back, outcome.rollback_failed
+            ));
+        } else {
+            lines.push(format!(
+                "rollback FAILED for {} step(s) — run the commands printed above by hand; `deliver status` says where each service stands.",
+                outcome.rollback_failed
+            ));
+        }
+    } else if outcome.rolled_back > 0 {
+        lines.push(format!(
+            "rolled back {} step(s) — the target is back on its previous release.",
+            outcome.rolled_back
+        ));
+    } else {
+        lines.push("no reversible step had run, so nothing needed rolling back.".to_string());
+    }
+    lines.push(format!("elapsed {elapsed}"));
+    lines
 }
 
 /// Which read-back the operator asked for.
@@ -3191,5 +3208,62 @@ fn cmd_preflight(explicit: ConfigArgs<'_>, only: &[String]) -> Result<i32> {
     } else {
         ui::note("fix the above before deploying.");
         Ok(2)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failed_outcome(
+        failed_step: Option<&str>,
+        rolled_back: usize,
+        rollback_failed: usize,
+        interrupted: bool,
+        abandoned: bool,
+    ) -> exec::Outcome {
+        exec::Outcome {
+            ok: false,
+            rolled_back,
+            rollback_failed,
+            failed_step: failed_step.map(str::to_string),
+            interrupted,
+            abandoned,
+            steps: Vec::new(),
+            rollback_steps: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn failure_summary_repeats_failed_step_after_rollback() {
+        let outcome = failed_outcome(Some("build image (web)"), 2, 0, false, false);
+        let lines = failure_summary_lines(&outcome, "4.2s");
+        assert_eq!(lines[0], "failed step: build image (web)");
+        assert!(lines[1].contains("rolled back 2 step(s)"), "{lines:?}");
+        assert_eq!(lines[2], "elapsed 4.2s");
+    }
+
+    #[test]
+    fn failure_summary_repeats_failed_step_when_rollback_fails() {
+        let outcome = failed_outcome(Some("verify http"), 1, 1, false, false);
+        let lines = failure_summary_lines(&outcome, "9.0s");
+        assert_eq!(lines[0], "failed step: verify http");
+        assert!(
+            lines[1].contains("rolled back 1 step(s), but rollback FAILED for 1 step(s)"),
+            "{lines:?}"
+        );
+        assert_eq!(lines[2], "elapsed 9.0s");
+    }
+
+    #[test]
+    fn failure_summary_omits_failed_step_line_when_none() {
+        let outcome = failed_outcome(None, 0, 0, false, false);
+        let lines = failure_summary_lines(&outcome, "0.5s");
+        assert!(
+            !lines.iter().any(|l| l.starts_with("failed step:")),
+            "{lines:?}"
+        );
+        assert!(lines[0].contains("no reversible step had run"), "{lines:?}");
+        assert_eq!(lines[1], "elapsed 0.5s");
     }
 }
