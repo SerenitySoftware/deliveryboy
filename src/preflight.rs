@@ -9,9 +9,11 @@ use crate::config::{Config, DnsCheck, Target};
 use crate::deployers::{ComposeProject, StepKind};
 use crate::plan::ServicePlan;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 pub struct Report {
     pub problems: Vec<String>,
@@ -252,6 +254,88 @@ fn input_files(config: &Config, repo_root: &Path) -> Vec<(String, bool)> {
         }
     }
     checks
+}
+
+/// Maximum time `preflight` waits for `docker info` to confirm the local
+/// Docker daemon is answering.
+const DOCKER_INFO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Probe local Docker daemon reachability with a bounded wall-clock timeout.
+/// Stderr is drained on a background thread so a noisy failure cannot block on
+/// a full pipe.
+fn probe_docker_daemon(mut cmd: Command, timeout: Duration) -> Result<(), String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run `docker info`: {e}"))?;
+
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let secs = timeout.as_secs();
+                    let budget = if secs > 0 && timeout.subsec_nanos() == 0 {
+                        format!("{secs}s")
+                    } else {
+                        format!("{:.1}s", timeout.as_secs_f64())
+                    };
+                    return Err(format!(
+                        "docker daemon did not respond to `docker info` within {budget} — start Docker and try again"
+                    ));
+                };
+                std::thread::sleep(remaining.min(Duration::from_millis(20)));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("could not wait on `docker info`: {e}"));
+            }
+        }
+    };
+
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if status.success() {
+        return Ok(());
+    }
+
+    let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+    let detail = stderr_text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(crate::secrets::redact::scrub);
+
+    match detail {
+        Some(msg) => Err(format!(
+            "docker daemon is not reachable (`docker info` failed: {msg}) — start Docker and try again"
+        )),
+        None => Err(format!(
+            "docker daemon is not reachable (`docker info` exited {status}) — start Docker and try again"
+        )),
+    }
+}
+
+fn docker_daemon_reachable() -> Result<(), String> {
+    let mut cmd = Command::new("docker");
+    cmd.arg("info");
+    probe_docker_daemon(cmd, DOCKER_INFO_TIMEOUT)
 }
 
 /// `docker compose` is a plugin, so `docker` on the path proves nothing.
@@ -557,6 +641,15 @@ pub fn run(
     }
     for tool in missing {
         problems.push(format!("required tool not installed locally: {tool}"));
+    }
+
+    // 1b. local docker daemon — when the plan invokes `docker` locally, confirm
+    // the daemon is answering before any remote step or build starts.
+    if present.iter().any(|t| *t == "docker") {
+        match docker_daemon_reachable() {
+            Ok(()) => checked.push("docker daemon reachable".to_string()),
+            Err(problem) => problems.push(problem),
+        }
     }
 
     // 2. input files
@@ -995,5 +1088,86 @@ mod tests {
         // A sudo that refuses `true` for any other reason — sudoers allowing
         // only the deploy's own commands — is not flagged (`env -n` errors).
         assert_eq!(run("env"), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn docker_daemon_probe_passes_when_command_succeeds() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo 'Server Version: 27.0'; exit 0"]);
+        assert!(probe_docker_daemon(cmd, Duration::from_secs(2)).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn docker_daemon_probe_reports_stderr_on_failure() {
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "echo 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock' >&2; exit 1",
+        ]);
+        let err = probe_docker_daemon(cmd, Duration::from_secs(2)).unwrap_err();
+        assert!(err.contains("docker daemon is not reachable"), "{err}");
+        assert!(err.contains("Cannot connect to the Docker daemon"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn docker_daemon_probe_reports_exit_status_when_stderr_is_empty() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exit 1"]);
+        let err = probe_docker_daemon(cmd, Duration::from_secs(2)).unwrap_err();
+        assert!(err.contains("docker daemon is not reachable"), "{err}");
+        assert!(err.contains("`docker info` exited"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn docker_daemon_probe_times_out_when_daemon_hangs() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 5"]);
+        let start = Instant::now();
+        let err = probe_docker_daemon(cmd, Duration::from_millis(150)).unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(
+            err.contains("did not respond to `docker info` within"),
+            "{err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "probe should time out promptly, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn docker_daemon_probe_reports_spawn_error() {
+        let cmd = Command::new("deliver-no-such-docker-binary");
+        let err = probe_docker_daemon(cmd, Duration::from_secs(1)).unwrap_err();
+        assert!(err.contains("cannot run `docker info`"), "{err}");
+    }
+
+    #[test]
+    fn tools_needed_detects_docker_only_for_local_docker_steps() {
+        use crate::deployers::PlannedStep;
+
+        let docker_plan = vec![ServicePlan {
+            service: "app".into(),
+            target: "prod".into(),
+            host: "box.example.com".into(),
+            after_tag: false,
+            steps: vec![PlannedStep::command("build", "docker build -t app:1 .")],
+            soak: None,
+        }];
+        assert!(tools_needed(&docker_plan).contains("docker"));
+
+        let ssh_only_plan = vec![ServicePlan {
+            service: "web".into(),
+            target: "prod".into(),
+            host: "box.example.com".into(),
+            after_tag: false,
+            steps: vec![PlannedStep::ssh("reload", "nginx -s reload")],
+            soak: None,
+        }];
+        assert!(!tools_needed(&ssh_only_plan).contains("docker"));
     }
 }
