@@ -681,8 +681,10 @@ pub fn run(
     }
 
     // 1b. local docker daemon — when the plan invokes `docker` locally, confirm
-    // the daemon is answering before any remote step or build starts.
-    if present.iter().any(|t| *t == "docker") {
+    // the daemon is answering before any remote step or build starts. Skipped
+    // on `--dry-run` (`!check_remote`) so offline compose/config validation
+    // still works without a running daemon.
+    if check_remote && present.iter().any(|t| *t == "docker") {
         match docker_daemon_reachable() {
             Ok(()) => checked.push("docker daemon reachable".to_string()),
             Err(problem) => problems.push(problem),
