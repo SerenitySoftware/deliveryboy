@@ -13,6 +13,7 @@ use std::io::Read;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
 pub struct Report {
@@ -260,9 +261,14 @@ fn input_files(config: &Config, repo_root: &Path) -> Vec<(String, bool)> {
 /// Docker daemon is answering.
 const DOCKER_INFO_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Cap buffered stderr bytes forwarded from the `docker info` reader thread;
+/// only the first non-empty line is reported, while the pipe keeps draining.
+const DOCKER_INFO_MAX_STDERR_BYTES: usize = 64 * 1024;
+
 /// Probe local Docker daemon reachability with a bounded wall-clock timeout.
 /// Stderr is drained on a background thread so a noisy failure cannot block on
-/// a full pipe.
+/// a full pipe, and both child polling and stderr collection share `timeout`
+/// so a lingering child helper holding the pipe never delays return.
 fn probe_docker_daemon(mut cmd: Command, timeout: Duration) -> Result<(), String> {
     let mut child = cmd
         .stdin(Stdio::null())
@@ -271,13 +277,29 @@ fn probe_docker_daemon(mut cmd: Command, timeout: Duration) -> Result<(), String
         .spawn()
         .map_err(|e| format!("cannot run `docker info`: {e}"))?;
 
-    let stderr_handle = child.stderr.take().map(|mut pipe| {
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+    if let Some(mut pipe) = child.stderr.take() {
         std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            buf
-        })
-    });
+            let mut sent = 0usize;
+            let mut chunk = [0u8; 4096];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if sent < DOCKER_INFO_MAX_STDERR_BYTES {
+                            let take = n.min(DOCKER_INFO_MAX_STDERR_BYTES - sent);
+                            if stderr_tx.send(chunk[..take].to_vec()).is_err() {
+                                break;
+                            }
+                            sent += take;
+                        }
+                    }
+                }
+            }
+        });
+    } else {
+        drop(stderr_tx);
+    }
 
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -307,12 +329,27 @@ fn probe_docker_daemon(mut cmd: Command, timeout: Duration) -> Result<(), String
         }
     };
 
-    let stderr_bytes = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-
     if status.success() {
         return Ok(());
+    }
+
+    let mut stderr_bytes = Vec::new();
+    loop {
+        match stderr_rx.try_recv() {
+            Ok(chunk) => {
+                stderr_bytes.extend_from_slice(&chunk);
+                continue;
+            }
+            Err(TryRecvError::Disconnected) => break,
+            Err(TryRecvError::Empty) => {}
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match stderr_rx.recv_timeout(remaining) {
+            Ok(chunk) => stderr_bytes.extend_from_slice(&chunk),
+            Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => break,
+        }
     }
 
     let stderr_text = String::from_utf8_lossy(&stderr_bytes);
@@ -1136,6 +1173,40 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(2),
             "probe should time out promptly, took {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn docker_daemon_probe_does_not_block_when_helper_keeps_stderr_open_on_success() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 2 >&2 & exit 0"]);
+        let start = Instant::now();
+        let result = probe_docker_daemon(cmd, Duration::from_millis(150));
+        let elapsed = start.elapsed();
+        assert!(result.is_ok(), "expected Ok(()), got {result:?}");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "stderr drain exceeded budget: {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn docker_daemon_probe_bounds_stderr_drain_when_helper_keeps_stderr_open_on_failure() {
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "echo 'Cannot connect to the Docker daemon' >&2; sleep 2 >&2 & exit 1",
+        ]);
+        let start = Instant::now();
+        let err = probe_docker_daemon(cmd, Duration::from_millis(150)).unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(err.contains("docker daemon is not reachable"), "{err}");
+        assert!(err.contains("Cannot connect to the Docker daemon"), "{err}");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "stderr drain exceeded budget: {elapsed:?}"
         );
     }
 
