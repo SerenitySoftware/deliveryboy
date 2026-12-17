@@ -78,6 +78,106 @@ pub fn resolve(explicit: Option<&Path>) -> Result<PathBuf> {
     }
 }
 
+/// A target directory shared with another app's config in the same repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedTargetDir {
+    pub other_app: String,
+    pub other_config: PathBuf,
+    pub host: String,
+    pub dir: String,
+}
+
+/// Find sibling configs in `repo_root` whose `app` differs from `config.app`
+/// and that deploy to the same `(host, dir)`.
+///
+/// Scans the standard config filenames plus any `*.yml` / `*.yaml` files under
+/// `.deliveryboy/`. Unreadable or non-Delivery-Boy YAML files are skipped
+/// quietly so unrelated files under `.deliveryboy/` never break validation.
+pub fn shared_target_dirs(
+    config: &Config,
+    config_path: &Path,
+    repo_root: &Path,
+) -> Vec<SharedTargetDir> {
+    let target_dirs = |cfg: &Config| -> std::collections::BTreeSet<(String, String)> {
+        let mut anchored = cfg.clone();
+        anchored.anchor_local_paths(repo_root);
+        let mut out = std::collections::BTreeSet::new();
+        for target in anchored.targets.values() {
+            let dir = target.dir.trim_end_matches(['/', '\\']).to_string();
+            if dir.is_empty() {
+                continue;
+            }
+            if target.is_local() {
+                out.insert(("local".to_string(), dir));
+            } else {
+                for host in target.hosts() {
+                    if !host.is_empty() {
+                        out.insert((host.clone(), dir.clone()));
+                    }
+                }
+            }
+        }
+        out
+    };
+
+    let mine = target_dirs(config);
+    if mine.is_empty() {
+        return Vec::new();
+    }
+
+    let current = config_path
+        .canonicalize()
+        .unwrap_or_else(|_| config_path.to_path_buf());
+    let mut candidates: Vec<PathBuf> = CANDIDATES
+        .iter()
+        .map(|rel| repo_root.join(rel))
+        .filter(|p| p.is_file())
+        .collect();
+    if let Ok(entries) = std::fs::read_dir(repo_root.join(".deliveryboy")) {
+        let mut extra: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| {
+                            matches!(ext.to_ascii_lowercase().as_str(), "yml" | "yaml")
+                        })
+            })
+            .collect();
+        extra.sort();
+        candidates.extend(extra);
+    }
+
+    let mut seen = std::collections::BTreeSet::new();
+    seen.insert(current);
+    let mut shared = Vec::new();
+    for sibling in candidates {
+        let canon = sibling.canonicalize().unwrap_or_else(|_| sibling.clone());
+        if !seen.insert(canon) {
+            continue;
+        }
+        let Ok(other) = load(&sibling) else {
+            continue;
+        };
+        if other.app == config.app {
+            continue;
+        }
+        for (host, dir) in target_dirs(&other) {
+            if mine.contains(&(host.clone(), dir.clone())) {
+                shared.push(SharedTargetDir {
+                    other_app: other.app.clone(),
+                    other_config: sibling.clone(),
+                    host,
+                    dir,
+                });
+            }
+        }
+    }
+    shared
+}
+
 /// How to log in to a target: the ssh-specific knobs, kept together rather than
 /// scattered across the target (user and port are ssh concerns, not target ones).
 #[derive(Debug, Clone, Serialize, Deserialize)]

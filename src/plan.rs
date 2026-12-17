@@ -209,6 +209,7 @@ pub fn compile_from(
                     .to_string_lossy()
                     .to_string(),
                 app: config.app.clone(),
+                service: name.clone(),
                 target: target.clone(),
                 host: host.clone(),
                 sudo: target.uses_sudo(),
@@ -281,6 +282,7 @@ pub fn compile_from(
                         .to_string_lossy()
                         .to_string(),
                     app: config.app.clone(),
+                    service: "after tag".to_string(),
                     target,
                     host: host.clone(),
                     sudo: false,

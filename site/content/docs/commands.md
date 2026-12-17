@@ -138,7 +138,7 @@ The rest is reported as **N steps I could not map**, each with its reason, inste
 
 ## `deliver validate`
 
-Check the config schema, service references, deployer names, and target names.
+Check the config schema, service references, deployer names, and target names. Warns when a sibling config in the same repository for another app targets the same host and directory.
 
 ## `deliver schema`
 
@@ -234,7 +234,7 @@ deliver history --limit 0
 
 Managed nginx services show their ingress checks and state that nginx installs do not record release history.
 
-A deploy that failed and was unwound is followed by a `(rollback)` row for the release it restored, so the live marker stays on what is actually running.
+A deploy that failed and was unwound is followed by a `(rollback)` row for the release it restored, so the live marker stays on what is actually running. Each row also records the app and service name so multiple configs sharing a target directory show only their own deploys (older rows recorded before those columns existed still appear).
 
 ## `deliver logs`
 

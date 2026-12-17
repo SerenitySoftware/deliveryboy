@@ -368,14 +368,17 @@ pub fn describe_step_back(back: &StepBack) -> String {
 }
 
 /// The shell that appends a rollback row to the target's history: the
-/// restored deploy id with its release and sha, and a sixth `rollback` field
-/// so `deliver history` can tell it from a re-deploy. Same numbering as the
-/// deployers' own record step.
+/// restored deploy id with its release and sha, a sixth `rollback` field
+/// so `deliver history` can tell it from a re-deploy, and the app and service
+/// names so configs sharing a target directory keep separate histories. Same
+/// numbering as the deployers' own record step.
 pub fn record_command(
     history_path: &str,
     deploy_id: &str,
     release: &str,
     sha: &str,
+    app: &str,
+    service: &str,
     sudo: &str,
 ) -> String {
     let dir = history_path
@@ -387,7 +390,7 @@ pub fn record_command(
         "set -e; {sudo}mkdir -p {dir}; \
          N=1; if {sudo}test -f {h}; then \
            N=$(( $({sudo}wc -l {h} | awk '{{print $1}}') + 1 )); fi; \
-         printf '%s\\t%s\\t%s\\t%s\\t%s\\trollback\\n' \"$N\" {id} {release} {sha} \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" \
+         printf '%s\\t%s\\t%s\\t%s\\t%s\\trollback\\t%s\\t%s\\n' \"$N\" {id} {release} {sha} \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" {app} {service} \
            | {sudo}tee -a {h} >/dev/null; \
          echo \"rollback #$N · \"{id}",
         dir = shell_quote(dir),
@@ -395,6 +398,8 @@ pub fn record_command(
         id = shell_quote(deploy_id),
         release = shell_quote(release),
         sha = shell_quote(sha),
+        app = shell_quote(app),
+        service = shell_quote(service),
     )
 }
 
@@ -413,22 +418,31 @@ pub const NOTHING_LIVE: &str = "none";
 /// failure before the record step adds nothing. `id_expr` is a shell command
 /// printing the restored deploy id; release and sha come from that id's own
 /// row, `unknown` when it has none.
-pub fn unwind_record_command(history_path: &str, stamp: &str, id_expr: &str, sudo: &str) -> String {
+pub fn unwind_record_command(
+    history_path: &str,
+    stamp: &str,
+    id_expr: &str,
+    app: &str,
+    service: &str,
+    sudo: &str,
+) -> String {
     format!(
         "H={h}; \
-         if {sudo}test -f \"$H\" && [ -n \"$({sudo}awk -F'\\t' -v id={stamp} '$2==id{{print 1; exit}}' \"$H\")\" ]; then \
+         if {sudo}test -f \"$H\" && [ -n \"$({sudo}awk -F'\\t' -v id={stamp} -v app={app} -v svc={svc} '$2==id && ($7==\"\" || ($7==app && ($8==\"\" || $8==svc))){{print 1; exit}}' \"$H\")\" ]; then \
            ID=$({id_expr}); \
            if [ -n \"$ID\" ]; then \
-             REL=$({sudo}awk -F'\\t' -v id=\"$ID\" '$2==id{{r=$3}} END{{print (r==\"\" ? \"unknown\" : r)}}' \"$H\"); \
-             SHA=$({sudo}awk -F'\\t' -v id=\"$ID\" '$2==id{{r=$4}} END{{print (r==\"\" ? \"unknown\" : r)}}' \"$H\"); \
+             REL=$({sudo}awk -F'\\t' -v id=\"$ID\" -v app={app} -v svc={svc} '$2==id && ($7==\"\" || ($7==app && ($8==\"\" || $8==svc))){{r=$3}} END{{print (r==\"\" ? \"unknown\" : r)}}' \"$H\"); \
+             SHA=$({sudo}awk -F'\\t' -v id=\"$ID\" -v app={app} -v svc={svc} '$2==id && ($7==\"\" || ($7==app && ($8==\"\" || $8==svc))){{r=$4}} END{{print (r==\"\" ? \"unknown\" : r)}}' \"$H\"); \
              N=$(( $({sudo}wc -l \"$H\" | awk '{{print $1}}') + 1 )); \
-             printf '%s\\t%s\\t%s\\t%s\\t%s\\trollback\\n' \"$N\" \"$ID\" \"$REL\" \"$SHA\" \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" \
+             printf '%s\\t%s\\t%s\\t%s\\t%s\\trollback\\t%s\\t%s\\n' \"$N\" \"$ID\" \"$REL\" \"$SHA\" \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" {app} {svc} \
                | {sudo}tee -a \"$H\" >/dev/null; \
              echo \"recorded rollback #$N · $ID\"; \
            fi; \
          fi",
         h = shell_quote(history_path),
         stamp = shell_quote(stamp),
+        app = shell_quote(app),
+        svc = shell_quote(service),
     )
 }
 
@@ -544,6 +558,8 @@ mod tests {
             sha: "abc1234def5678".into(),
             at: "2026-02-02T10:00:00Z".into(),
             rollback: false,
+            app: None,
+            service: None,
         }
     }
 
@@ -757,9 +773,61 @@ mod tests {
             "20260101-aaa",
             "v0.1.0; rm -rf /",
             "abc",
+            "demo-app",
+            "web",
             "",
         );
         assert!(cmd.contains("'v0.1.0; rm -rf /'"), "{cmd}");
-        assert!(cmd.contains("\\trollback\\n"), "{cmd}");
+        assert!(cmd.contains("\\trollback\\t%s\\t%s\\n"), "{cmd}");
+        assert!(cmd.contains("'demo-app' 'web'"), "{cmd}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unwind_record_skips_other_apps_and_tags_the_rollback_row() {
+        use std::process::Command;
+
+        let fixture = crate::deployers::http_test_support::Context::new();
+        let history = fixture.ctx.repo_root.join("history.tsv");
+        std::fs::write(
+            &history,
+            "\
+1\t20260101-app1\tv1.0.0\taaa1111\t2026-01-01T00:00:00Z\tdeploy\tdemo-app\tstack\n\
+2\t20260102-site1\tv9.0.0\tbbb2222\t2026-01-02T00:00:00Z\tdeploy\tdemo-site\tsite\n\
+3\t20260103-app2\tv1.1.0\tccc3333\t2026-01-03T00:00:00Z\tdeploy\tdemo-app\tstack\n",
+        )
+        .unwrap();
+
+        let id_expr = format!(
+            "awk -F'\\t' -v id={} -v app={} -v svc={} '($7==\"\" || ($7==app && ($8==\"\" || $8==svc))){{if($2==id){{print p; exit}} p=$2}}' \"$H\"",
+            shell_quote("20260103-app2"),
+            shell_quote("demo-app"),
+            shell_quote("stack"),
+        );
+        let cmd = unwind_record_command(
+            history.to_str().unwrap(),
+            "20260103-app2",
+            &id_expr,
+            "demo-app",
+            "stack",
+            "",
+        );
+        let out = Command::new("sh").arg("-c").arg(&cmd).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let written = std::fs::read_to_string(&history).unwrap();
+        let last = written.lines().last().unwrap();
+        let fields: Vec<&str> = last.split('\t').collect();
+        assert_eq!(fields.len(), 8, "{last}");
+        assert_eq!(fields[0], "4");
+        assert_eq!(fields[1], "20260101-app1");
+        assert_eq!(fields[2], "v1.0.0");
+        assert_eq!(fields[3], "aaa1111");
+        assert_eq!(fields[5], "rollback");
+        assert_eq!(fields[6], "demo-app");
+        assert_eq!(fields[7], "stack");
     }
 }

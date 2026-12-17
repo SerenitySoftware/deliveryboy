@@ -259,6 +259,11 @@ mod tests {
 
     #[test]
     fn second_waiter_blocks_until_first_releases() {
+        // `acquire_at` treats a rising process-wide interrupt count as Ctrl-C.
+        // Other tests raise that count, so this wait takes the same turn they do.
+        let _turn = crate::interrupt::SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let path = temp_lock("serial");
         let _ = std::fs::remove_dir_all(&path);
 

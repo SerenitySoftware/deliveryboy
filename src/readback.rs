@@ -314,6 +314,29 @@ pub struct Deploy {
     /// release it restored, not one that was shipped at that time.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub rollback: bool,
+    /// The app (`config.app`) that wrote this row, when recorded (column 7).
+    /// Older rows without the column are `None` and match any app.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    /// The service name that wrote this row, when recorded (column 8).
+    /// Older rows without the column are `None` and match any service.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+}
+
+impl Deploy {
+    /// True when this row belongs to `(app, service)`, or is a legacy row
+    /// written before the app/service columns existed.
+    pub fn belongs_to(&self, app: &str, service: &str) -> bool {
+        match &self.app {
+            None => true,
+            Some(row_app) if row_app != app => false,
+            Some(_) => match &self.service {
+                None => true,
+                Some(row_service) => row_service == service,
+            },
+        }
+    }
 }
 
 /// Everything read back for one service on one host.
@@ -951,12 +974,20 @@ pub fn sort_backups(text: &str) -> Vec<String> {
 
 /// Parse `.deliver/history.tsv`, newest first.
 ///
-/// Rows that are not five tab-separated fields are skipped rather than guessed
-/// at: the file is appended to by a shell `printf` on the target and a
+/// Rows that are not at least five tab-separated fields are skipped rather than
+/// guessed at: the file is appended to by a shell `printf` on the target and a
 /// half-written line should not turn into a confident wrong answer. A sixth
-/// field of `rollback` marks a row `deliver rollback` wrote; older readers
-/// ignore it.
+/// field of `rollback` marks a row `deliver rollback` wrote (`deploy` or absent
+/// for a normal deploy); optional seventh and eighth fields record the app and
+/// service so configs sharing a target directory can filter their own history.
 pub fn parse_history(text: &str) -> Vec<Deploy> {
+    let field = |fields: &[&str], idx: usize| -> Option<String> {
+        fields
+            .get(idx)
+            .map(|f| f.trim())
+            .filter(|f| !f.is_empty())
+            .map(str::to_string)
+    };
     let mut rows: Vec<Deploy> = text
         .lines()
         .filter_map(|line| {
@@ -971,11 +1002,22 @@ pub fn parse_history(text: &str) -> Vec<Deploy> {
                 sha: fields[3].trim().to_string(),
                 at: fields[4].trim().to_string(),
                 rollback: fields.get(5).is_some_and(|f| f.trim() == "rollback"),
+                app: field(&fields, 6),
+                service: field(&fields, 7),
             })
         })
         .collect();
     rows.reverse();
     rows
+}
+
+/// Parse `.deliver/history.tsv`, newest first, keeping only rows belonging to
+/// `(app, service)` plus legacy rows without an app column.
+pub fn parse_history_for(text: &str, app: &str, service: &str) -> Vec<Deploy> {
+    parse_history(text)
+        .into_iter()
+        .filter(|row| row.belongs_to(app, service))
+        .collect()
 }
 
 /// Read every request off its target, one connection per (target, host).
@@ -1052,6 +1094,7 @@ pub fn read(requests: Vec<Request>, targets: &BTreeMap<String, Target>) -> Vec<S
             // release readback shape without inventing deploy records.
             let state = request.state.unwrap_or(ReleaseState {
                 history_path: String::new(),
+                app: String::new(),
                 live_path: None,
                 releases_dir: None,
                 previous_marker: None,
@@ -1083,7 +1126,13 @@ pub fn read(requests: Vec<Request>, targets: &BTreeMap<String, Target>) -> Vec<S
             releases.reverse();
             let history = answer
                 .get(&format!("{i}:history"))
-                .map(|text| parse_history(text))
+                .map(|text| {
+                    if state.app.is_empty() {
+                        parse_history(text)
+                    } else {
+                        parse_history_for(text, &state.app, &request.service)
+                    }
+                })
                 .unwrap_or_default();
             let (mut containers, docker_reachable) = if reachable {
                 answer
@@ -1431,6 +1480,7 @@ mod tests {
     fn state() -> ReleaseState {
         ReleaseState {
             history_path: "/var/app/.deliver/history.tsv".into(),
+            app: "demo".into(),
             live_path: Some("/var/app/web".into()),
             releases_dir: Some("/var/app/releases".into()),
             previous_marker: Some("/var/app/releases/.deliver-previous".into()),
@@ -1859,5 +1909,62 @@ mod tests {
         let json: serde_json::Value = serde_json::to_value(&down).unwrap();
         assert_eq!(json["docker_reachable"], false);
         assert!(json.get("containers").is_none());
+    }
+
+    #[test]
+    fn parse_history_reads_app_and_service_columns_and_legacy_rows() {
+        let text = "\
+            1\t20260101-a\tv0.1.0\taaa\t2026-01-01T00:00:00Z\n\
+            2\t20260101-a\tv0.1.0\taaa\t2026-01-01T01:00:00Z\trollback\n\
+            3\t20260202-b\tv0.2.0\tbbb\t2026-02-02T00:00:00Z\tdeploy\tdemo-app\tweb\n\
+            4\t20260202-b\tv0.2.0\tbbb\t2026-02-02T01:00:00Z\trollback\tdemo-app\tweb\n";
+        let rows = parse_history(text);
+        assert_eq!(rows.len(), 4);
+
+        // Newest first.
+        assert_eq!(rows[0].number, "4");
+        assert!(rows[0].rollback);
+        assert_eq!(rows[0].app.as_deref(), Some("demo-app"));
+        assert_eq!(rows[0].service.as_deref(), Some("web"));
+
+        assert_eq!(rows[1].number, "3");
+        assert!(!rows[1].rollback);
+        assert_eq!(rows[1].app.as_deref(), Some("demo-app"));
+        assert_eq!(rows[1].service.as_deref(), Some("web"));
+
+        assert_eq!(rows[2].number, "2");
+        assert!(rows[2].rollback);
+        assert_eq!(rows[2].app, None);
+        assert_eq!(rows[2].service, None);
+
+        assert_eq!(rows[3].number, "1");
+        assert!(!rows[3].rollback);
+        assert_eq!(rows[3].app, None);
+        assert_eq!(rows[3].service, None);
+    }
+
+    #[test]
+    fn parse_history_for_filters_by_app_and_service_while_keeping_legacy_rows() {
+        let text = "\
+            1\t20260101-leg\tv0.1.0\t111\t2026-01-01T00:00:00Z\n\
+            2\t20260201-app1\tv1.0.0\t222\t2026-02-01T00:00:00Z\tdeploy\tdemo-app\tstack\n\
+            3\t20260202-site1\tv0.5.0\t333\t2026-02-02T00:00:00Z\tdeploy\tdemo-site\tsite\n\
+            4\t20260203-wrk1\tv1.0.1\t444\t2026-02-03T00:00:00Z\tdeploy\tdemo-app\tworker\n\
+            5\t20260204-site2\tv0.6.0\t555\t2026-02-04T00:00:00Z\tdeploy\tdemo-site\tsite\n";
+
+        let app_rows = parse_history_for(text, "demo-app", "stack");
+        let app_ids: Vec<&str> = app_rows.iter().map(|d| d.deploy_id.as_str()).collect();
+        assert_eq!(app_ids, vec!["20260201-app1", "20260101-leg"]);
+
+        let site_rows = parse_history_for(text, "demo-site", "site");
+        let site_ids: Vec<&str> = site_rows.iter().map(|d| d.deploy_id.as_str()).collect();
+        assert_eq!(
+            site_ids,
+            vec!["20260204-site2", "20260202-site1", "20260101-leg"]
+        );
+
+        let worker_rows = parse_history_for(text, "demo-app", "worker");
+        let worker_ids: Vec<&str> = worker_rows.iter().map(|d| d.deploy_id.as_str()).collect();
+        assert_eq!(worker_ids, vec!["20260203-wrk1", "20260101-leg"]);
     }
 }

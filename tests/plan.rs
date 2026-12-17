@@ -7765,7 +7765,11 @@ fn the_compose_unwind_appends_its_rollback_row_conditionally() {
         "{undo}"
     );
     assert!(undo.contains("trollback"), "{undo}");
-    assert!(undo.contains("$2==id{print 1; exit}"), "{undo}");
+    assert!(
+        undo.contains("$2==id &&") && undo.contains("{print 1; exit}"),
+        "{undo}"
+    );
+    assert!(undo.contains("-v app='demo' -v svc='app'"), "{undo}");
 }
 
 #[cfg(unix)]
@@ -12002,6 +12006,255 @@ services:
         "{err}"
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("OK — demo:"));
+}
+
+#[cfg(unix)]
+#[test]
+fn configs_sharing_a_target_dir_keep_separate_status_and_history_and_preserve_legacy_rows() {
+    let dir = tmpdir("shared-dir-history");
+    let target_dir = dir.join("shared-target");
+    std::fs::create_dir_all(target_dir.join(".deliver")).unwrap();
+    // Pre-existing legacy 5-column row (no app/service columns) must still count.
+    std::fs::write(
+        target_dir.join(".deliver/history.tsv"),
+        "1\t20260101-0000-leg0001\tv0.1.0\t1111111deadbeef\t2026-01-01T00:00:00Z\n",
+    )
+    .unwrap();
+
+    // Two configs in the same repo sharing one target dir:
+    // - .deliver.yml (app: demo-app, compose stack)
+    // - .deliveryboy/site.yml (app: demo-site, static files deployed into subdir `site`)
+    std::fs::write(
+        dir.join("docker-compose.yml"),
+        "services:\n  web:\n    image: demo-app:latest\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join("public")).unwrap();
+    std::fs::write(dir.join("public/index.html"), "<h1>docs</h1>\n").unwrap();
+
+    let app_cfg = write_config(
+        &dir,
+        &format!(
+            r#"
+version: 1
+app: demo-app
+defaults: {{target: box}}
+targets:
+  box: {{host: localhost, method: local, sudo: false, dir: {}}}
+services:
+  stack:
+    deployer: docker-compose
+    config: {{files: [docker-compose.yml]}}
+"#,
+            target_dir.display()
+        ),
+    );
+    std::fs::create_dir_all(dir.join(".deliveryboy")).unwrap();
+    let site_cfg = dir.join(".deliveryboy/site.yml");
+    std::fs::write(
+        &site_cfg,
+        format!(
+            r#"
+version: 1
+app: demo-site
+defaults: {{target: box}}
+targets:
+  box: {{host: localhost, method: local, sudo: false, dir: {}}}
+services:
+  site:
+    deployer: files
+    config:
+      src: public
+      unpack: true
+      remote_subdir: site
+"#,
+            target_dir.display()
+        ),
+    )
+    .unwrap();
+
+    // Record an app deploy, then deploy the site for real (method: local) so
+    // the site's row is newer in the shared .deliver/history.tsv.
+    let mut history_text =
+        std::fs::read_to_string(target_dir.join(".deliver/history.tsv")).unwrap();
+    history_text.push_str(
+        "2\t20260916-1200-app1111\tv1.2.0\tapp1111deadbeef\t2026-09-16T12:00:00Z\tdeploy\tdemo-app\tstack\n",
+    );
+    std::fs::write(target_dir.join(".deliver/history.tsv"), history_text).unwrap();
+
+    let deploy_site = deliver()
+        .current_dir(&dir)
+        .args(["--config"])
+        .arg(&site_cfg)
+        .args(["deploy", "--yes", "--version", "v2.0.0"])
+        .output()
+        .unwrap();
+    let deploy_site_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&deploy_site.stdout),
+        String::from_utf8_lossy(&deploy_site.stderr)
+    );
+    assert!(deploy_site.status.success(), "{deploy_site_text}");
+
+    // The shared history file now contains the legacy row, the app row, and the site row.
+    let shared_tsv = std::fs::read_to_string(target_dir.join(".deliver/history.tsv")).unwrap();
+    assert!(
+        shared_tsv.contains("\tdeploy\tdemo-site\tsite"),
+        "{shared_tsv}"
+    );
+    assert!(
+        shared_tsv.contains("\tdeploy\tdemo-app\tstack"),
+        "{shared_tsv}"
+    );
+
+    // `deliver status` and `deliver history` for demo-app must show v1.2.0 (not v2.0.0)
+    // and must include the legacy v0.1.0 row while hiding demo-site's deploy.
+    let app_status = deliver()
+        .current_dir(&dir)
+        .args(["--config"])
+        .arg(&app_cfg)
+        .arg("status")
+        .output()
+        .unwrap();
+    let app_status_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&app_status.stdout),
+        String::from_utf8_lossy(&app_status.stderr)
+    );
+    assert!(app_status.status.success(), "{app_status_text}");
+    assert!(
+        app_status_text.contains("v1.2.0 · 20260916-1200-app1111"),
+        "{app_status_text}"
+    );
+    assert!(!app_status_text.contains("v2.0.0"), "{app_status_text}");
+
+    let app_history = deliver()
+        .current_dir(&dir)
+        .args(["--config"])
+        .arg(&app_cfg)
+        .arg("history")
+        .output()
+        .unwrap();
+    let app_history_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&app_history.stdout),
+        String::from_utf8_lossy(&app_history.stderr)
+    );
+    assert!(app_history.status.success(), "{app_history_text}");
+    assert!(
+        app_history_text.contains("20260916-1200-app1111"),
+        "{app_history_text}"
+    );
+    assert!(
+        app_history_text.contains("20260101-0000-leg0001"),
+        "{app_history_text}"
+    );
+    assert!(!app_history_text.contains("v2.0.0"), "{app_history_text}");
+
+    // `deliver status` and `deliver history` for demo-site must show v2.0.0 and
+    // the legacy v0.1.0 row while hiding demo-app's deploy.
+    let site_status = deliver()
+        .current_dir(&dir)
+        .args(["--config"])
+        .arg(&site_cfg)
+        .arg("status")
+        .output()
+        .unwrap();
+    let site_status_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&site_status.stdout),
+        String::from_utf8_lossy(&site_status.stderr)
+    );
+    assert!(site_status.status.success(), "{site_status_text}");
+    assert!(site_status_text.contains("v2.0.0"), "{site_status_text}");
+    assert!(
+        !site_status_text.contains("20260916-1200-app1111"),
+        "{site_status_text}"
+    );
+
+    let site_history = deliver()
+        .current_dir(&dir)
+        .args(["--config"])
+        .arg(&site_cfg)
+        .arg("history")
+        .output()
+        .unwrap();
+    let site_history_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&site_history.stdout),
+        String::from_utf8_lossy(&site_history.stderr)
+    );
+    assert!(site_history.status.success(), "{site_history_text}");
+    assert!(site_history_text.contains("v2.0.0"), "{site_history_text}");
+    assert!(
+        site_history_text.contains("20260101-0000-leg0001"),
+        "{site_history_text}"
+    );
+    assert!(
+        !site_history_text.contains("20260916-1200-app1111"),
+        "{site_history_text}"
+    );
+}
+
+#[test]
+fn validate_warns_when_sibling_config_for_another_app_shares_target_dir() {
+    let dir = tmpdir("validate-shared-dir");
+    std::fs::write(
+        dir.join("docker-compose.yml"),
+        "services:\n  web:\n    image: demo:latest\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join("public")).unwrap();
+    std::fs::write(dir.join("public/index.html"), "<h1>hi</h1>\n").unwrap();
+
+    let app_cfg = write_config(
+        &dir,
+        r#"
+version: 1
+app: demo-app
+defaults: {target: prod}
+targets:
+  prod: {host: app.example.com, user: deploy, dir: /srv/demo}
+services:
+  stack:
+    deployer: docker-compose
+    config: {files: [docker-compose.yml]}
+"#,
+    );
+    std::fs::create_dir_all(dir.join(".deliveryboy")).unwrap();
+    std::fs::write(
+        dir.join(".deliveryboy/site.yml"),
+        r#"
+version: 1
+app: demo-site
+defaults: {target: prod}
+targets:
+  prod: {host: app.example.com, user: deploy, dir: /srv/demo/}
+services:
+  site:
+    deployer: files
+    config: {src: public, unpack: true, remote_subdir: site}
+"#,
+    )
+    .unwrap();
+
+    let out = deliver()
+        .current_dir(&dir)
+        .args(["--config"])
+        .arg(&app_cfg)
+        .arg("validate")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("app 'demo-app' and 'demo-site'")
+            && stderr.contains("/srv/demo")
+            && stderr.contains("app.example.com"),
+        "{stderr}"
+    );
+    assert!(stdout.contains("OK — demo-app:"), "{stdout}");
 }
 
 #[cfg(unix)]
