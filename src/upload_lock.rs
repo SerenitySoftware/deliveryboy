@@ -259,6 +259,12 @@ mod tests {
 
     #[test]
     fn second_waiter_blocks_until_first_releases() {
+        // Waiting treats a process-wide Ctrl-C count as an abort. Other tests
+        // raise that count; take the same turn they do so this wait is not
+        // cancelled by a neighbour.
+        let _turn = crate::interrupt::SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let path = temp_lock("serial");
         let _ = std::fs::remove_dir_all(&path);
 
