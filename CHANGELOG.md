@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.4.5 — 2026-12-17
+
+### Added
+
+- Add `deliver unlock`, which removes a deploy lock only when its owner file names this machine and the recorded deploy process is no longer running. A lock held by another machine, or by a `deliver` process that is still running, is left in place (#92).
+- Add `transport: ssh-layers` for Docker Compose image deploys. Locally built layers are served from a loopback registry over an SSH tunnel, so the target pulls only layers it does not already have (#90).
+- Count docs-site page views with cookieless PostHog in production builds (memory persistence, no autocapture or session recording, URLs without query or fragment) and record install-command copies and links to the CLI source. The CLI itself still sends no telemetry (#87).
+- Also count docs-site page views with Fathom. Install-command and CLI-source events stay in PostHog (#88).
+
+### Changed
+
+- Serialize heavy image uploads on one machine so concurrent `deliver` runs do not upload at once, and reclaim a lock whose process has exited (#90).
+- Skip `scp` compression when every non-recursive file is already compressed (#90).
+- Make Docker Compose tarball uploads resumable with rsync into a `.part` file, then rename it into place. Unchanged images are gzipped deterministically so a surviving partial file can resume (#91).
+- When a plan runs Docker locally, preflight checks that the daemon answers (`docker info`, 10 second limit) before remote steps. `deliver deploy --dry-run` skips that live probe (#94).
+
+### Fixed
+
+- Retry rollback steps and deploy-lock release on transient SSH drops, remove partial uploads when an upload fails or is interrupted, and print the exact manual recovery command when retries run out (#92).
+- Repeat the failed step name after rollback output so the step that failed stays visible (#94).
+- Scope `deliver history` and `deliver status` to the app and service on each `.deliver/history.tsv` row, so a deploy that shares a target directory is not shown as another app's release. `deliver validate` warns when a sibling config targets the same host and directory (#93).
+
 ## 0.4.4 — 2026-12-14
 
 ### Added

@@ -19,7 +19,7 @@ deliver deploy --dry-run --target production   # what would this do to prod?
 deliver deploy --target staging
 ```
 
-It replaces `defaults.target` for this run, so every service without its own `target:` follows it; a service that pins its own target keeps it, and the "Loading configuration" phase says so. The name must be one the config defines, and it is echoed there and in the release confirmation (`Deploy release v1.4.0 (abc1234) to staging, …?`). It works with every command that reads the config — `plan`, `preflight`, `deploy`, `verify`, `status`, `history`, `logs` and `rollback` — but not with `fleet`, where each repo names its own targets.
+It replaces `defaults.target` for this run, so every service without its own `target:` follows it; a service that pins its own target keeps it, and the "Loading configuration" phase says so. The name must be one the config defines, and it is echoed there and in the release confirmation (`Deploy release v1.4.0 (abc1234) to staging, …?`). It works with every command that reads the config — `plan`, `preflight`, `deploy`, `verify`, `status`, `history`, `logs`, `rollback` and `unlock` — but not with `fleet`, where each repo names its own targets.
 
 `deliver --version` prints the CLI version. `deliver --help` and `deliver COMMAND --help` show the installed command surface.
 
@@ -181,6 +181,21 @@ After preflight, `deploy` reads what each target has live and lists the commits 
 A service with a [`soak:`](../configuration/#soak) window keeps `deploy` attached after the release is live, re-running its checks until the window closes; a failure inside it rolls back like any failed check. `--no-soak` skips the windows (the checks still run once).
 
 Before the first step that changes anything, `deploy` takes an advisory lock on each target and refuses if another run holds it (exit code `2`, nothing built or shipped). `--force` takes the lock anyway. A dry run takes no lock. See [Safety](../safety/).
+
+## `deliver unlock`
+
+Remove a deploy lock left behind by this machine.
+
+```bash
+deliver unlock
+deliver unlock --service web
+```
+
+`deploy` and `rollback` release that lock when they finish, including after a failed step. A run that dies — a killed process, a closed laptop, a dropped connection — can leave it in place. `deliver unlock` removes it only when the lock's owner file names this machine and the recorded deploy process is no longer running. A lock held by another machine is refused, and so is a lock whose `deliver` process is still running on this machine. A missing lock is success: there is nothing to remove.
+
+With no `--service`, every enabled service's target is checked (or every target, when none of the enabled services name one). Repeat `--service NAME` to limit the run. `--target` follows the usual target rules. The command exits `0` when every checked lock is absent or removed, and `1` when any lock is refused or cannot be removed. A removal that fails prints a manual command for that lock directory. Config and usage errors exit `2`.
+
+A lock older than the target's stale window is still taken over by the next `deploy` (see [Safety](../safety/)). `unlock` clears a lock from this machine before that window, without `--force`.
 
 ## `deliver maintenance on|off`
 
