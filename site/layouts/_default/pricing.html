@@ -1,0 +1,36 @@
+{{ define "main" }}
+<section class="docs-hero">
+    <div class="shell">
+        <p class="eyebrow"><span></span> Pricing</p>
+        <h1>One flat price for Teams.</h1>
+        <p class="lede">The <code>deliver</code> CLI is free. Delivery Boy Teams adds more pipelines, members, and run capacity for one price.</p>
+    </div>
+</section>
+<section class="shell pricing-section">
+    <div class="plan-grid">
+        <article class="plan">
+            <h2>Free</h2>
+            <p>For individuals and small teams just getting started.</p>
+            <ul>
+                <li>1 active pipeline</li>
+                <li>3 team members</li>
+                <li>50 runs per calendar month (UTC)</li>
+            </ul>
+            <p class="plan-price"><strong>$0 / month.</strong> No credit card required.</p>
+        </article>
+        <article class="plan plan-featured">
+            <h2>Teams</h2>
+            <p>For teams that need more pipelines, members, and run capacity.</p>
+            <p>One flat price: members, pipelines and runs are not counted for the price.</p>
+            <p class="plan-price"><strong>$99 / organization / month.</strong> Billed in USD through Stripe.</p>
+        </article>
+    </div>
+    <div class="doc-content plan-terms">
+        <h2>Trial and cancellation</h2>
+        <ul>
+            <li>Every new organization starts with a <strong>14-day Teams trial</strong> — no credit card required. If the organization has not subscribed when the trial ends, it moves to Free.</li>
+            <li>Organization owners can cancel from Billing settings through the Customer Portal. Cancellation takes effect at the end of the paid period; Teams access continues until then.</li>
+        </ul>
+    </div>
+</section>
+{{ end }}
