@@ -1,25 +1,25 @@
 ---
 title: "Teams"
-description: "How the planned paid service differs from the free local CLI."
+description: "The paid hosted service for teams that need shared history, approvals, schedules, and isolated runners."
 weight: 7
 ---
 
-Delivery Boy Teams is a planned paid hosted service for groups that need shared control around releases. It is in private development. Public signup and billing are closed.
+Delivery Boy Teams is the paid hosted service for teams that need shared control around releases. Public signup and billing are open.
 
 Teams is optional. Without it, the CLI still runs on your machine and connects directly to your targets. A release does not pass through Delivery Boy infrastructure.
 
 ## What stays free and local
 
-The `deliver` CLI will continue to work without an account or hosted service. Local and CI users keep:
+The `deliver` CLI continues to work without an account or hosted service. Local and CI users keep:
 
 - `.deliver.yml` in their repository;
 - plan, preflight, deploy, verify, and rollback commands;
 - local secret providers and SSH targets;
 - the built-in deployers.
 
-## What Teams will add
+## What Teams includes
 
-The paid service is intended to add:
+Teams adds:
 
 - shared run history and logs;
 - roles and approval rules;
@@ -28,10 +28,30 @@ The paid service is intended to add:
 - isolated remote runners;
 - managed retention, audit, and support.
 
-The service will not require users to move basic release logic out of their repository.
+The service does not require moving basic release logic out of your repository.
 
-## Preview status
+## Plans
 
-Before Teams accepts untrusted users or payment, customer jobs need isolated workers with scoped secrets, network limits, resource limits, and log redaction. The service also needs invites, enforced roles, account recovery, billing controls, and an audit trail.
+The `deliver` CLI is free. Delivery Boy Teams is one flat price: **$99 / organization / month**, billed in USD through Stripe. Members, pipelines, and runs are not counted for the price.
 
-Until those checks pass, treat Teams as a private alpha for trusted users only.
+**Free** is for individuals and small teams just getting started:
+
+- 1 active pipeline
+- 3 team members
+- 50 runs per calendar month (UTC)
+- **$0 / month.** No credit card required.
+
+**Teams** is for teams that need more pipelines, members, and run capacity:
+
+- Unlimited active pipelines, team members, and runs
+- **$99 / organization / month.** Billed in USD through Stripe.
+
+Every new organization starts with a **14-day Teams trial** — no credit card required. If the organization has not subscribed when the trial ends, it moves to Free.
+
+Organization owners can cancel from Billing settings through the Customer Portal. Cancellation takes effect at the end of the paid period; Teams access continues until then.
+
+See [Pricing](/pricing/) for the current plan details.
+
+## Get started
+
+A new organization gets Teams access immediately through the 14-day trial. Subscribe from Billing settings to continue after the trial ends.
