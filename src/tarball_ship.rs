@@ -12,6 +12,9 @@
 //! (protocol 29) and Linux GNU `rsync` 3.x: both keep the partial file on
 //! disconnect, resume via block-checksum delta transfer without re-sending
 //! already-arrived bytes, and verify the whole-file checksum before exiting 0.
+//! macOS `openrsync` exits with code `16` on socket drops (in addition to the
+//! GNU codes `10/11/12/14/23/24/30/35/255`); all are treated as retryable so
+//! the `.part` file survives and the next attempt resumes from it.
 
 use crate::config::Target;
 use crate::exec::{forward_scrubbed_lines, ssh_args_for_run};
@@ -135,7 +138,7 @@ pub(crate) fn build_rsync_args(
 pub(crate) fn is_retryable_rsync_exit(code: Option<i32>) -> bool {
     match code {
         None => true,
-        Some(10 | 11 | 12 | 14 | 23 | 24 | 30 | 35 | 255) => true,
+        Some(10 | 11 | 12 | 14 | 16 | 23 | 24 | 30 | 35 | 255) => true,
         Some(_) => false,
     }
 }
@@ -346,8 +349,12 @@ ssh:
             Some(10),
             Some(11),
             Some(12),
+            Some(14),
+            Some(16),
             Some(23),
+            Some(24),
             Some(30),
+            Some(35),
             Some(255),
             None,
         ] {
