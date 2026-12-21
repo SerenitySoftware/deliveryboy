@@ -15,7 +15,7 @@ Start with [Getting started](/docs/getting-started/), then use the configuration
 - [Commands](/docs/commands/) — what each CLI command does and when to use it.
 - [Deployers](/docs/deployers/) — built-in release types for sites, files, Compose apps, nginx, macOS, and custom commands.
 - [Safety](/docs/safety/) — trust boundaries, secrets, remote access, and rollback limits.
-- [Teams](/docs/teams/) — the planned paid service and what remains local.
+- [Teams](/docs/teams/) — the paid hosted service and what remains local.
 
 ## How Delivery Boy approaches a release
 
