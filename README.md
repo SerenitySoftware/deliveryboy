@@ -8,7 +8,7 @@ machine. No Delivery Boy account, daemon, or hosted runner is required.
 
 ## Status
 
-The CLI is in public beta. Releases (currently `0.4.2`) include macOS and Linux
+The CLI is in public beta. Releases (currently `0.4.5`) include macOS and Linux
 binaries built and tested on the release operator's machine, plus an unsigned
 Windows x86-64 zip cross-built locally in Docker with MinGW. Windows support
 still needs native command execution and a local Windows test host; a
@@ -33,7 +33,7 @@ deliver --version
 ```
 
 Versioned macOS, Linux, and Windows x86-64 archives with SHA-256 checksums are
-attached to GitHub releases (currently `v0.4.2`). Every install method provides
+attached to GitHub releases (currently `v0.4.5`). Every install method provides
 the `deliver` command. The CLI collects no telemetry or usage data; it only
 connects to the targets, tools, and optional Slack webhook you configure in
 `.deliver.yml`.
@@ -47,11 +47,11 @@ brew install serenitysoftware/tap/deliveryboy
 The tap repository still needs to be created and published. Use Cargo or a
 release archive for now. WinGet packages will follow.
 
-For Windows x86-64 (available starting in `v0.4.1`; current release `v0.4.2`),
+For Windows x86-64 (available starting in `v0.4.1`; current release `v0.4.5`),
 download `deliveryboy-<version>-x86_64-pc-windows-gnu.zip` and `SHA256SUMS` from
 the [GitHub release](https://github.com/SerenitySoftware/deliveryboy/releases).
 In PowerShell, replace `<version>` with that release's version (for example,
-`0.4.2`):
+`0.4.5`):
 
 ```powershell
 $archive = 'deliveryboy-<version>-x86_64-pc-windows-gnu.zip'
