@@ -12,6 +12,9 @@
 //! (protocol 29) and Linux GNU `rsync` 3.x: both keep the partial file on
 //! disconnect, resume via block-checksum delta transfer without re-sending
 //! already-arrived bytes, and verify the whole-file checksum before exiting 0.
+//! macOS `openrsync` exits with code `16` on socket drops (in addition to the
+//! GNU codes `10/11/12/14/23/24/30/35/255`); all are treated as retryable so
+//! the `.part` file survives and the next attempt resumes from it.
 
 use crate::config::Target;
 use crate::exec::{forward_scrubbed_lines, ssh_args_for_run};
@@ -135,7 +138,7 @@ pub(crate) fn build_rsync_args(
 pub(crate) fn is_retryable_rsync_exit(code: Option<i32>) -> bool {
     match code {
         None => true,
-        Some(10 | 11 | 12 | 14 | 23 | 24 | 30 | 35 | 255) => true,
+        Some(10 | 11 | 12 | 14 | 16 | 23 | 24 | 30 | 35 | 255) => true,
         Some(_) => false,
     }
 }
@@ -346,8 +349,12 @@ ssh:
             Some(10),
             Some(11),
             Some(12),
+            Some(14),
+            Some(16),
             Some(23),
+            Some(24),
             Some(30),
+            Some(35),
             Some(255),
             None,
         ] {
@@ -526,6 +533,112 @@ exec sh -c "$cmd"
         let log = fs::read_to_string(&log_file).unwrap();
         assert!(log.contains("attempt=1 partial=65536"), "{log}");
         assert!(log.contains("attempt=2 resuming_from=65536"), "{log}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retries_openrsync_exit_16_and_resumes_from_part() {
+        use std::os::unix::fs::PermissionsExt;
+        let _serial = interrupt::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _armed = interrupt::arm();
+
+        let tmp = TempDir::new("openrsync-16");
+        let src = tmp.0.join("demo-image.tar.gz");
+        let remote_dir = tmp.0.join("remote");
+        fs::create_dir_all(&remote_dir).unwrap();
+        let dest = remote_dir.join("demo-image.tar.gz");
+        let part = PathBuf::from(part_path(dest.to_str().unwrap()));
+
+        let payload: Vec<u8> = (0..(128 * 1024))
+            .map(|i| ((i * 19 + 5) % 251) as u8)
+            .collect();
+        fs::write(&src, &payload).unwrap();
+
+        let attempts_file = tmp.0.join("rsync-attempts");
+        let log_file = tmp.0.join("transfer.log");
+
+        // Stock macOS openrsync exits 16 ("unexpected end of file") when SSH
+        // drops mid-upload. Attempt 1 writes a partial file and exits 16;
+        // attempt 2 must see that .part survived and finish the transfer.
+        let fake_rsync = tmp.0.join("fake-rsync");
+        let fake_rsync_script = format!(
+            r#"#!/bin/sh
+set -e
+ATTEMPTS_FILE="{attempts}"
+LOG_FILE="{log}"
+PART_FILE="{part}"
+FINAL_FILE="{dest}"
+
+n=0
+if [ -f "$ATTEMPTS_FILE" ]; then
+    n=$(cat "$ATTEMPTS_FILE")
+fi
+n=$((n + 1))
+echo "$n" > "$ATTEMPTS_FILE"
+
+if [ "$n" -eq 1 ]; then
+    if [ -e "$FINAL_FILE" ]; then
+        echo "final file existed during attempt 1" >&2
+        exit 98
+    fi
+    dd if="{src}" of="$PART_FILE" bs=1024 count=32 2>/dev/null
+    echo "attempt=1 partial=$(wc -c < "$PART_FILE" | tr -d ' ')" >> "$LOG_FILE"
+    echo "rsync: error: unexpected end of file" >&2
+    exit 16
+fi
+
+prev_size=$(wc -c < "$PART_FILE" | tr -d ' ')
+if [ "$prev_size" -ne 32768 ]; then
+    echo "expected 32768 byte partial file, got $prev_size" >&2
+    exit 97
+fi
+if [ -e "$FINAL_FILE" ]; then
+    echo "final file existed before upload finished" >&2
+    exit 96
+fi
+echo "attempt=$n resuming_from=$prev_size" >> "$LOG_FILE"
+rsync --partial --inplace --no-whole-file -p "{src}" "$PART_FILE"
+"#,
+            attempts = attempts_file.display(),
+            log = log_file.display(),
+            part = part.display(),
+            dest = dest.display(),
+            src = src.display(),
+        );
+        fs::write(&fake_rsync, fake_rsync_script).unwrap();
+        fs::set_permissions(&fake_rsync, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_ssh = tmp.0.join("fake-ssh");
+        fs::write(
+            &fake_ssh,
+            "#!/bin/sh\nset -e\ncmd=\"\"\nfor arg in \"$@\"; do cmd=\"$arg\"; done\nexec sh -c \"$cmd\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_ssh, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let target = sample_ssh_target();
+        let ok = ship_tarball_remote_with(
+            fake_rsync.to_str().unwrap(),
+            fake_ssh.to_str().unwrap(),
+            &target,
+            "app.example.com",
+            src.to_str().unwrap(),
+            dest.to_str().unwrap(),
+            true,
+            true,
+            4,
+            Duration::from_millis(10),
+        )
+        .unwrap();
+
+        assert!(ok, "expected openrsync exit 16 to retry and succeed");
+        assert_eq!(fs::read_to_string(&attempts_file).unwrap().trim(), "2");
+        assert_eq!(fs::read(&dest).unwrap(), payload);
+        assert!(!part.exists(), ".part file must be renamed to final path");
+
+        let log = fs::read_to_string(&log_file).unwrap();
+        assert!(log.contains("attempt=1 partial=32768"), "{log}");
+        assert!(log.contains("attempt=2 resuming_from=32768"), "{log}");
     }
 
     #[cfg(unix)]

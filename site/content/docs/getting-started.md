@@ -20,7 +20,7 @@ Cargo installs the command into its binary directory, normally `~/.cargo/bin`. M
 
 Versioned macOS, Linux, and Windows x86-64 archives are also available from the
 [GitHub release](https://github.com/SerenitySoftware/deliveryboy/releases)
-(current release `v0.4.2`). Delivery Boy builds and tests the macOS and Linux
+(current release `v0.4.5`). Delivery Boy builds and tests the macOS and Linux
 archives on the release operator's machine, cross-builds the Windows x86-64 zip
 locally in Docker with MinGW (unsigned and untested on Windows), and uploads all
 archives after pushing the release tag. Each release includes SHA-256 checksums.
@@ -41,11 +41,11 @@ running it.
 
 ### Windows x86-64
 
-Starting with `v0.4.1` (current release `v0.4.2`), each GitHub release ships
+Starting with `v0.4.1` (current release `v0.4.5`), each GitHub release ships
 `deliveryboy-<version>-x86_64-pc-windows-gnu.zip`, cross-built locally in Docker
 with MinGW. Download the zip and `SHA256SUMS` from the
 [GitHub release](https://github.com/SerenitySoftware/deliveryboy/releases), then
-run this in PowerShell with that release's version (for example, `0.4.2`):
+run this in PowerShell with that release's version (for example, `0.4.5`):
 
 ```powershell
 $archive = 'deliveryboy-<version>-x86_64-pc-windows-gnu.zip'
