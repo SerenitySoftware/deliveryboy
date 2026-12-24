@@ -22,6 +22,7 @@
     {{ $css := resources.Get "css/site.css" | minify | fingerprint }}
     <link rel="stylesheet" href="{{ $css.RelPermalink }}">
     {{ partial "analytics.html" . }}
+    {{ partial "teams-access-script.html" . }}
 </head>
 <body>
     {{ partial "header.html" . }}
