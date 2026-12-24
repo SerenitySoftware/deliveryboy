@@ -28,9 +28,11 @@
     <div class="doc-content plan-terms">
         <h2>Trial and cancellation</h2>
         <ul>
-            <li>Every new organization starts with a <strong>14-day Teams trial</strong> — no credit card required. If the organization has not subscribed when the trial ends, it moves to Free.</li>
+            <li data-teams-closed>Public signup is invite-only for now. Invited organizations still start with a <strong>14-day Teams trial</strong> — no credit card required. If the organization has not subscribed when the trial ends, it moves to Free.</li>
+            <li data-teams-open hidden>Every new organization starts with a <strong>14-day Teams trial</strong> — no credit card required. If the organization has not subscribed when the trial ends, it moves to Free.</li>
             <li>Organization owners can cancel from Billing settings through the Customer Portal. Cancellation takes effect at the end of the paid period; Teams access continues until then.</li>
         </ul>
+        {{ partial "teams-access-links.html" . }}
     </div>
 </section>
 {{ end }}

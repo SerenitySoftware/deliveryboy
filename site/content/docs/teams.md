@@ -4,7 +4,7 @@ description: "The paid hosted service for teams that need shared history, approv
 weight: 7
 ---
 
-Delivery Boy Teams is the paid hosted service for teams that need shared control around releases. Public signup and billing are open.
+Delivery Boy Teams is the paid hosted service for teams that need shared control around releases. <span data-teams-closed>Billing is live. Public signup is invite-only for now.</span><span data-teams-open hidden>Public signup and billing are open.</span>
 
 Teams is optional. Without it, the CLI still runs on your machine and connects directly to your targets. A release does not pass through Delivery Boy infrastructure.
 
@@ -46,7 +46,7 @@ The `deliver` CLI is free. Delivery Boy Teams is one flat price: **$99 / organiz
 - Unlimited active pipelines, team members, and runs
 - **$99 / organization / month.** Billed in USD through Stripe.
 
-Every new organization starts with a **14-day Teams trial** — no credit card required. If the organization has not subscribed when the trial ends, it moves to Free.
+<span data-teams-closed>Invited organizations start with a <strong>14-day Teams trial</strong> — no credit card required. If the organization has not subscribed when the trial ends, it moves to Free.</span><span data-teams-open hidden>Every new organization starts with a <strong>14-day Teams trial</strong> — no credit card required. If the organization has not subscribed when the trial ends, it moves to Free.</span>
 
 Organization owners can cancel from Billing settings through the Customer Portal. Cancellation takes effect at the end of the paid period; Teams access continues until then.
 
@@ -54,4 +54,9 @@ See [Pricing](/pricing/) for the current plan details.
 
 ## Get started
 
-A new organization gets Teams access immediately through the 14-day trial. Subscribe from Billing settings to continue after the trial ends.
+<p data-teams-closed>Access is invite-only while public signup stays closed. An invited organization gets Teams access immediately through the 14-day trial. Subscribe from Billing settings to continue after the trial ends.</p>
+<p data-teams-open hidden>A new organization gets Teams access immediately through the 14-day trial. Subscribe from Billing settings to continue after the trial ends.</p>
+<div class="actions teams-access-links" data-teams-open hidden>
+<a class="button button-primary" href="/signup">Start 14-day trial</a>
+<a class="button button-quiet" href="/login">Sign in</a>
+</div>
