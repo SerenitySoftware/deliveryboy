@@ -480,7 +480,11 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
     for path in &parsed.var_files {
         plan.push_str(&format!(" {}", shell_quote(&format!("-var-file={path}"))));
     }
+    let mut plan_secret = secret;
     for (name, raw) in &parsed.vars {
+        if raw.contains("{secret:") {
+            plan_secret = true;
+        }
         let value = expand_value(raw, ctx)?;
         plan.push_str(&format!(
             " {}",
@@ -502,18 +506,18 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
             plan,
             parsed.dir.clone(),
         ),
-        secret,
+        plan_secret,
     ));
 
     let mut apply = format!(
-        "{env}{} apply -input=false -auto-approve -lock-timeout={} {}",
+        "{env}{} apply -input=false -auto-approve -lock-timeout={}",
         parsed.binary,
         shell_quote(&parsed.lock_timeout),
-        shell_quote(&plan_file)
     );
     for arg in &parsed.extra_args {
         apply.push_str(&format!(" {}", shell_quote(arg)));
     }
+    apply.push_str(&format!(" {}", shell_quote(&plan_file)));
     steps.push(mark_secret(
         PlannedStep::command_in(
             format!("{} apply ({})", parsed.binary, parsed.dir),
@@ -712,6 +716,53 @@ backend_config: [backend.hcl, "bucket=example-tfstate"]
             "{plan}"
         );
         assert!(!plan.contains(";"), "{plan}");
+    }
+
+    #[test]
+    fn extra_args_precede_plan_file_on_apply() {
+        let fixture = local_ctx();
+        let cfg: Value = serde_yaml::from_str(
+            r#"
+dir: infra
+extra_args: [-compact-warnings, -no-color]
+"#,
+        )
+        .unwrap();
+        let steps = compile(&cfg, &fixture.ctx).unwrap();
+        let (apply, _) = command_of(&steps[3]);
+        let flag_pos = apply.find("-compact-warnings").expect("{apply}");
+        let color_pos = apply.find("-no-color").expect("{apply}");
+        let plan_pos = apply.find("fixture-service-tfplan").expect("{apply}");
+        assert!(flag_pos < color_pos && color_pos < plan_pos, "{apply}");
+    }
+
+    #[test]
+    fn secret_in_vars_marks_plan_step_secret_without_leaking_label() {
+        let mut fixture = local_ctx();
+        std::fs::write(
+            fixture.ctx.repo_root.join(".env.test"),
+            "TF_API_TOKEN=super-secret-token-value\n",
+        )
+        .unwrap();
+        fixture.ctx.secrets = std::rc::Rc::new(crate::secrets::Resolver::new(
+            vec![crate::secrets::resolve::Provider::File {
+                path: ".env.test".into(),
+            }],
+            &fixture.ctx.repo_root,
+        ));
+        let cfg: Value = serde_yaml::from_str(
+            r#"
+dir: infra
+vars:
+  api_token: "{secret:TF_API_TOKEN}"
+"#,
+        )
+        .unwrap();
+        let steps = compile(&cfg, &fixture.ctx).unwrap();
+        assert!(!steps[1].secret);
+        assert!(steps[2].secret);
+        assert!(!steps[2].label.contains("super-secret-token-value"));
+        assert!(!steps[3].secret);
     }
 
     #[test]
