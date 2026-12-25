@@ -103,6 +103,25 @@ This deployer needs the Apple signing and notarization tools on a macOS release 
 
 Before publishing, it copies the live `appcast.xml` to `.deliver/macos-appcast/` under the target directory. A failed verify, Ctrl-C, or `deliver rollback` puts that feed back (or removes the feed when there was none), so clients stop updating into the build. Published DMGs stay in place, and a client that already updated keeps the new build.
 
+## `terraform`
+
+Run Terraform or OpenTofu `init`, `plan`, and `apply` on a `method: local` target. Delivery Boy writes a binary plan file, then applies that same file so the apply matches the plan.
+
+```yaml
+services:
+  infra:
+    deployer: terraform
+    config:
+      dir: infra/terraform
+      binary: terraform
+      workspace: production
+      var_files: [prod.tfvars]
+      vars:
+        app_version: "{version}"
+```
+
+`dir` is required and must stay inside the repository. `binary` defaults to `terraform`; set `tofu` to use OpenTofu. Non-local targets are refused: this deployer runs on the machine that runs `deliver`.
+
 ## `commands`
 
 Run explicit local and SSH steps when a built-in deployer does not cover a small project-specific need.

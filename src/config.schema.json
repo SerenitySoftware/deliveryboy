@@ -300,7 +300,8 @@
             "macos-app",
             "macos_app",
             "nginx-vhost",
-            "nginx_vhost"
+            "nginx_vhost",
+            "terraform"
           ]
         },
         "target": { "description": "Target name (default `defaults.target`).", "type": "string" },
@@ -340,6 +341,10 @@
         {
           "if": { "properties": { "deployer": { "enum": ["nginx-vhost", "nginx_vhost"] } }, "required": ["deployer"] },
           "then": { "properties": { "config": { "$ref": "#/definitions/nginxVhostConfig" } } }
+        },
+        {
+          "if": { "properties": { "deployer": { "const": "terraform" } }, "required": ["deployer"] },
+          "then": { "properties": { "config": { "$ref": "#/definitions/terraformConfig" } } }
         }
       ]
     },
@@ -528,6 +533,74 @@
           }
         },
         "verify": { "description": "Check the live vhost after install (default true).", "type": "boolean" }
+      }
+    },
+    "terraformConfig": {
+      "type": "object",
+      "required": ["dir"],
+      "properties": {
+        "dir": {
+          "description": "Repo-relative Terraform root directory. Absolute paths and `..` are refused.",
+          "type": "string"
+        },
+        "binary": {
+          "description": "Executable to run (default terraform). Use tofu for OpenTofu.",
+          "type": "string",
+          "default": "terraform"
+        },
+        "workspace": {
+          "description": "Workspace selected or created with `workspace select -or-create`.",
+          "type": "string"
+        },
+        "var_files": {
+          "description": "Variable files passed as `-var-file` in order.",
+          "$ref": "#/definitions/stringList"
+        },
+        "vars": {
+          "description": "Variables passed as `-var=key=value`. Values may use `{version}` `{release}` `{deploy}` `{sha}` `{work}`.",
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "backend_config": {
+          "description": "Backend settings passed as `-backend-config` during init.",
+          "$ref": "#/definitions/stringList"
+        },
+        "targets": {
+          "description": "Resource addresses passed as `-target`.",
+          "$ref": "#/definitions/stringList"
+        },
+        "env": {
+          "description": "Environment variables for Terraform. Values may use `{secret:NAME}` and the usual templates.",
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "lock_timeout": {
+          "description": "State lock timeout passed as `-lock-timeout` (default 5m).",
+          "type": "string",
+          "default": "5m"
+        },
+        "plan_file": {
+          "description": "Binary plan path written by plan and consumed by apply (default `{work}/{service}-tfplan`).",
+          "type": "string"
+        },
+        "allow_destroy": {
+          "description": "Allow a plan that destroys resources. Default false; enforcement ships separately.",
+          "type": "boolean",
+          "default": false
+        },
+        "parallelism": {
+          "description": "Passed as `-parallelism`. Must be at least 1.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "outputs_file": {
+          "description": "Path for `terraform output -json` after apply.",
+          "type": "string"
+        },
+        "extra_args": {
+          "description": "Additional CLI arguments for plan and apply.",
+          "$ref": "#/definitions/stringList"
+        }
       }
     }
   }

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Add a `terraform` deployer that runs Terraform or OpenTofu `init`, `plan`, and `apply` on a `method: local` target.
+
 ## 0.4.5 — 2026-12-17
 
 ### Added

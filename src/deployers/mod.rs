@@ -7,6 +7,7 @@ pub mod files;
 pub mod hugo;
 pub mod macos_app;
 pub mod nginx_vhost;
+pub mod terraform;
 
 use crate::config::{Config, Service, Target};
 use anyhow::{bail, Result};
@@ -800,6 +801,7 @@ pub fn compile_service(
         // existing configs keep working.
         "macos-app" | "macos_app" => macos_app::compile(&service.config, ctx)?,
         "nginx-vhost" | "nginx_vhost" => nginx_vhost::compile(&service.config, ctx)?,
+        "terraform" => terraform::compile(&service.config, ctx)?,
         other => bail!(
             "unknown deployer '{other}' (have: {})",
             known_deployers().join(", ")
@@ -844,6 +846,7 @@ pub fn known_deployers() -> &'static [&'static str] {
         "hugo",
         "macos-app",
         "nginx-vhost",
+        "terraform",
     ]
 }
 

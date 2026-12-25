@@ -383,6 +383,48 @@ fn validate_accepts_sample_config() {
 }
 
 #[test]
+fn validate_accepts_terraform_fixture() {
+    let dir = tmpdir("validate-terraform");
+    std::fs::create_dir_all(dir.join("infra/terraform")).unwrap();
+    std::fs::write(dir.join("infra/terraform/prod.tfvars"), "name = \"demo\"\n").unwrap();
+    let cfg = write_config(
+        &dir,
+        r#"
+version: 1
+app: demo
+defaults: {target: local}
+targets:
+  local: {method: local, dir: .}
+services:
+  infra:
+    deployer: terraform
+    config:
+      dir: infra/terraform
+      binary: tofu
+      workspace: staging
+      var_files: [infra/terraform/prod.tfvars]
+      vars:
+        app_version: "{version}"
+"#,
+    );
+    let out = deliver()
+        .current_dir(&dir)
+        .arg("--config")
+        .arg(&cfg)
+        .arg("validate")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("demo"), "{stdout}");
+    assert!(stdout.contains("1 service(s)"), "{stdout}");
+}
+
+#[test]
 fn plan_compiles_the_real_sample_recipe() {
     let dir = tmpdir("plan");
     let cfg = write_config(&dir, SAMPLE);
