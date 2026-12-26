@@ -90,6 +90,8 @@ pub enum StepKind {
     Command {
         command: String,
         cwd: Option<String>,
+        #[serde(skip_serializing)]
+        env: Vec<(String, String)>,
     },
     Ssh {
         command: String,
@@ -365,6 +367,7 @@ impl PlannedStep {
             kind: StepKind::Command {
                 command: command.into(),
                 cwd: None,
+                env: Vec::new(),
             },
             rollback: None,
             rollback_hint: None,
@@ -392,6 +395,7 @@ impl PlannedStep {
             kind: StepKind::Command {
                 command: command.into(),
                 cwd: Some(cwd.into()),
+                env: Vec::new(),
             },
             rollback: None,
             rollback_hint: None,
@@ -644,6 +648,15 @@ impl PlannedStep {
         } = &mut self.kind
         {
             *follow_redirects = follow;
+        }
+        self
+    }
+
+    /// Attach environment variables to a local `Command` step without
+    /// embedding them in the shell command string or serialized plan JSON.
+    pub fn with_env(mut self, vars: Vec<(String, String)>) -> Self {
+        if let StepKind::Command { env, .. } = &mut self.kind {
+            *env = vars;
         }
         self
     }

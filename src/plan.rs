@@ -343,3 +343,10 @@ pub fn render(plan: &[ServicePlan]) -> String {
     }
     crate::secrets::redact::scrub(out.trim_end())
 }
+
+/// Serialize a compiled plan as scrubbed pretty-printed JSON.
+pub fn render_json(plan: &[ServicePlan]) -> Result<String> {
+    Ok(crate::secrets::redact::scrub(
+        &serde_json::to_string_pretty(plan)?,
+    ))
+}
