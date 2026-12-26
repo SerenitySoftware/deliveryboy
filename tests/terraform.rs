@@ -972,3 +972,66 @@ output "endpoint" {
         serde_json::json!({"host": "db.internal.test", "port": 5432})
     );
 }
+
+#[test]
+fn examples_terraform_config_passes_deliver_validate() {
+    let example = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/terraform/.deliver.yml");
+    let out = Command::new(env!("CARGO_BIN_EXE_deliver"))
+        .arg("--config")
+        .arg(&example)
+        .arg("validate")
+        .output()
+        .unwrap();
+    let body = text(&out);
+    assert!(
+        out.status.success(),
+        "examples/terraform/.deliver.yml failed `deliver validate`:\n{body}"
+    );
+}
+
+#[test]
+fn deliver_init_scaffolds_valid_terraform_config() {
+    let fixture = Fixture::new("init-roundtrip");
+    let tf_dir = fixture.dir.join("infra/terraform");
+    fs::create_dir_all(&tf_dir).unwrap();
+    fs::write(tf_dir.join("main.tf"), "terraform {}\n").unwrap();
+    // Remove the fixture's default `infra/main.tf` so `infra/terraform/` is detected.
+    let _ = fs::remove_file(fixture.dir.join("infra/main.tf"));
+
+    let init_out = Command::new(env!("CARGO_BIN_EXE_deliver"))
+        .args(["init", "--path"])
+        .arg(&fixture.dir)
+        .arg("--write")
+        .output()
+        .unwrap();
+    let init_body = text(&init_out);
+    assert!(init_out.status.success(), "{init_body}");
+    assert!(init_body.contains("deployer: terraform"), "{init_body}");
+    assert!(init_body.contains("method: local"), "{init_body}");
+
+    let cfg = fixture.dir.join(".deliver.yml");
+    assert!(cfg.exists());
+
+    let validate_out = Command::new(env!("CARGO_BIN_EXE_deliver"))
+        .current_dir(&fixture.dir)
+        .arg("--config")
+        .arg(&cfg)
+        .arg("validate")
+        .output()
+        .unwrap();
+    let validate_body = text(&validate_out);
+    assert!(validate_out.status.success(), "{validate_body}");
+
+    let plan_out = Command::new(env!("CARGO_BIN_EXE_deliver"))
+        .current_dir(&fixture.dir)
+        .arg("--config")
+        .arg(&cfg)
+        .arg("plan")
+        .output()
+        .unwrap();
+    let plan_body = text(&plan_out);
+    assert!(plan_out.status.success(), "{plan_body}");
+    assert!(plan_body.contains("terraform init"), "{plan_body}");
+    assert!(plan_body.contains("terraform plan"), "{plan_body}");
+    assert!(plan_body.contains("terraform apply"), "{plan_body}");
+}

@@ -108,9 +108,15 @@ Before publishing, it copies the live `appcast.xml` to `.deliver/macos-appcast/`
 Run Terraform or OpenTofu `init`, `plan`, and `apply` on a `method: local` target. Delivery Boy writes a binary plan file, then applies that same file so the apply matches the plan.
 
 ```yaml
+targets:
+  local:
+    method: local
+    dir: .
+
 services:
   infra:
     deployer: terraform
+    target: local
     config:
       dir: infra/terraform
       binary: terraform
@@ -118,15 +124,55 @@ services:
       var_files: [prod.tfvars]
       vars:
         app_version: "{version}"
+      backend_config: [backend.hcl]
+      env:
+        AWS_PROFILE: example-prod
+      lock_timeout: 5m
+      allow_destroy: false
+      outputs_file: "{work}/tf-outputs.json"
 ```
 
-`dir` is required and must stay inside the repository. `binary` defaults to `terraform`; set `tofu` to use OpenTofu. Non-local targets are refused: this deployer runs on the machine that runs `deliver`.
+Non-local targets are refused: this deployer runs on the machine that runs `deliver`.
 
-By default `allow_destroy` is `false`. After `plan`, Delivery Boy inspects `show -json` and refuses apply when any resource action includes `delete` (including replace). The error lists those resource addresses. Set `allow_destroy: true` only when that destroy or replace is intended.
+### Configuration keys
 
-When `outputs_file` is set (repo-relative or under `{work}`), a successful apply writes `output -json` to that path with mode `0600`. Output values are not printed.
+| Key | Default | Description |
+| --- | --- | --- |
+| `dir` | *(required)* | Repo-relative Terraform root directory. Absolute paths and `..` are refused. |
+| `binary` | `terraform` | Executable to run. Set `tofu` to use OpenTofu. |
+| `workspace` | *(none)* | Workspace selected or created with `<binary> workspace select -or-create <name>`. |
+| `var_files` | `[]` | Repo-relative variable files passed as `-var-file=...` in order. |
+| `vars` | `{}` | Variables passed as `-var=key=value`. Values expand `{version}`, `{release}`, `{deploy}`, `{sha}`, `{work}`, and `{secret:NAME}` (secret values are passed through a non-serialized process environment variable, never written into the plan string). |
+| `backend_config` | `[]` | Repo-relative files or `key=value` entries passed as `-backend-config=...` during `init`. |
+| `targets` | `[]` | Resource addresses passed as `-target=...` to `plan`. |
+| `env` | `{}` | Environment variables for `init`, `workspace`, `plan`, destroy guard, `apply`, and `output`. Values expand `{secret:NAME}` and the usual templates. |
+| `lock_timeout` | `5m` | State lock timeout passed as `-lock-timeout=...` to `plan` and `apply`. |
+| `plan_file` | `{work}/{service}-tfplan` | Binary plan path written by `plan` and applied by `apply`. |
+| `allow_destroy` | `false` | Allow a plan that destroys or replaces resources. When `false`, destroy or replace plans fail before `apply`. |
+| `parallelism` | *(tool default)* | Integer `>= 1` passed as `-parallelism=...` to `plan` and `apply`. |
+| `outputs_file` | *(none)* | Repo-relative or `{work}/...` path where `<binary> output -json` is written atomically with mode `0600` after `apply`. |
+| `extra_args` | `[]` | Extra CLI arguments passed to `plan` and `apply`. |
+| `preflight_init` | `false` | Run a full `init -input=false` (backend included) during preflight instead of `init -backend=false`. |
+
+### Safety default (`allow_destroy`)
+
+By default `allow_destroy` is `false`. After `plan`, Delivery Boy inspects `<binary> show -json` and refuses `apply` when any resource action includes `delete` (including replace). The error lists those resource addresses. Set `allow_destroy: true` only when that destroy or replace is intended.
+
+### Outputs (`outputs_file`)
+
+When `outputs_file` is set (repo-relative or under `{work}`, such as `{work}/tf-outputs.json`), a successful `apply` writes `<binary> output -json` atomically to that path with mode `0600`. Output values are never printed to the console. A downstream service using `needs: [infra]` can read that file during the same deploy; see [`examples/terraform/.deliver.yml`](https://github.com/SerenitySoftware/deliveryboy/blob/main/examples/terraform/.deliver.yml).
+
+### OpenTofu (`tofu`)
+
+Set `binary: tofu` to run OpenTofu instead of Terraform. The same `init`, `workspace`, `plan`, destroy guard, `apply`, `output -json`, and preflight checks run against `tofu`.
+
+### Preflight, status, and rollback
 
 `deliver preflight` (and the preflight phase of every deploy) checks each enabled `terraform` service before release steps run: `dir` exists and holds a `.tf` or `.tf.json` file; every `var_files` entry and every file-path `backend_config` entry is a file under `dir`; every `{secret:NAME}` in `env` resolves; the binary is on `PATH` and answers `<binary> version` within 10 seconds; and the configuration validates. Validation runs `<binary> init -backend=false -input=false` (skipped when `dir/.terraform` already exists) and then `<binary> validate -no-color`, each limited to 120 seconds, with no remote state access and no backend credentials. `init -backend=false` still installs providers and writes `.terraform` and the lock file under `dir`, so a first run needs the provider registry. Set `preflight_init: true` to run a full `init -input=false` (backend included, using `env` and `backend_config`) instead, which needs the backend credentials.
+
+Each successful `apply` records a deploy row in `.deliver/history.tsv` under the local target directory so `deliver status` and `deliver history` report the last applied release and commit.
+
+`deliver rollback` and `deliver rollback --to` refuse `terraform` services (exit code `2`): Terraform mutates external infrastructure state that cannot be rolled back by swapping symlinks. To undo an infrastructure change, revert the git commit and run `deliver deploy` forward, or recover Terraform state explicitly.
 
 ## `commands`
 

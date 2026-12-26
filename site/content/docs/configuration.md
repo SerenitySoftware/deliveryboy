@@ -51,7 +51,7 @@ services:
 
 ## Targets
 
-A target describes where a release goes. A target can name more than one host. SSH defaults to port 22 and supports a key or the running SSH agent.
+A target describes where a release goes. A target can name more than one host. SSH defaults to port 22 and supports a key or the running SSH agent. Local deployers such as [`terraform`](../deployers/#terraform) run on a `method: local` target (with `dir: .` or a local state directory) instead of over SSH.
 
 ```yaml
 targets:
@@ -88,7 +88,7 @@ targets:
 
 ## Services and order
 
-Each service uses one deployer. Use `needs` to order related services:
+Each service uses one deployer. Use `needs` to order related services (for example, running a [`terraform`](../deployers/#terraform) `infra` service before an application service that reads its `outputs_file`):
 
 ```yaml
 services:
