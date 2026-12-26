@@ -580,8 +580,9 @@ fn terraform_checks(
             inputs_ok = false;
         }
         for rel in files {
-            if !repo_root.join(&rel).exists() {
-                problems.push(format!("{MISSING_FILE}{rel}"));
+            if !dir.join(&rel).is_file() {
+                let path = Path::new(&parsed.dir).join(&rel);
+                problems.push(format!("{MISSING_FILE}{}", path.display()));
                 inputs_ok = false;
             }
         }
@@ -684,6 +685,10 @@ fn terraform_checks(
             init.current_dir(&dir).arg("init").arg("-input=false");
             if !parsed.preflight_init {
                 init.arg("-backend=false");
+            } else {
+                for item in &parsed.backend_config {
+                    init.arg(format!("-backend-config={item}"));
+                }
             }
             init.args(["-no-color"]).envs(init_env.iter().cloned());
             let shown = if parsed.preflight_init {
@@ -1625,6 +1630,7 @@ mod tests {
         assert!(!tools_needed(&ssh_only_plan).contains("docker"));
     }
 
+    #[cfg(unix)]
     fn sh(script: &str) -> Command {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", script]);

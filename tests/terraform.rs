@@ -337,11 +337,18 @@ fn preflight_skips_init_when_already_initialized() {
 fn preflight_init_opt_in_initializes_the_backend() {
     let fixture = Fixture::new("pf-init");
     fixture.shim("clean");
-    fixture.config("      preflight_init: true\n");
+    fixture.config("      preflight_init: true\n      backend_config: [backend.hcl, \"bucket=demo\"]\n      env: {TF_TEST_ENV: preflight-fixture-value}\n");
+    fs::write(fixture.dir.join("infra/backend.hcl"), "# fixture\n").unwrap();
     let out = preflight(&fixture);
     assert!(out.status.success(), "{}", text(&out));
     let log = fixture.log();
-    assert!(log.contains("init -input=false -no-color"), "{log}");
+    assert!(
+        log.contains(
+            "init -input=false -backend-config=backend.hcl -backend-config=bucket=demo -no-color"
+        ),
+        "{log}"
+    );
+    assert!(log.contains("env:init=preflight-fixture-value"), "{log}");
     assert!(!log.contains("-backend=false"), "{log}");
 }
 
@@ -376,7 +383,9 @@ fn preflight_refuses_a_missing_binary() {
 fn preflight_refuses_a_missing_dir_var_file_and_backend_file() {
     let fixture = Fixture::new("pf-inputs");
     fixture.shim("clean");
-    fixture.config("      var_files: [infra/prod.tfvars]\n      backend_config: [infra/backend.hcl, \"bucket=demo\"]\n");
+    fixture.config(
+        "      var_files: [prod.tfvars]\n      backend_config: [backend.hcl, \"bucket=demo\"]\n",
+    );
     let out = preflight(&fixture);
     let body = text(&out);
     assert!(!out.status.success(), "{body}");
@@ -391,6 +400,32 @@ fn preflight_refuses_a_missing_dir_var_file_and_backend_file() {
         body.contains("missing file referenced by config: infra"),
         "{body}"
     );
+}
+
+#[test]
+fn preflight_checks_input_files_relative_to_the_terraform_root() {
+    let fixture = Fixture::new("pf-relative-files");
+    fixture.shim("clean");
+    fixture.config("      var_files: [prod.tfvars]\n      backend_config: [backend.hcl]\n");
+    // Files at the repository root are not the files Terraform will read.
+    for name in ["prod.tfvars", "backend.hcl"] {
+        fs::write(fixture.dir.join(name), "# wrong location\n").unwrap();
+    }
+    let out = preflight(&fixture);
+    let body = text(&out);
+    assert!(!out.status.success(), "{body}");
+    assert!(body.contains("infra/prod.tfvars"), "{body}");
+    assert!(body.contains("infra/backend.hcl"), "{body}");
+
+    // A directory is not a readable input file either.
+    fs::create_dir(fixture.dir.join("infra/prod.tfvars")).unwrap();
+    fs::write(fixture.dir.join("infra/backend.hcl"), "# fixture\n").unwrap();
+    assert!(!preflight(&fixture).status.success());
+
+    fs::remove_dir(fixture.dir.join("infra/prod.tfvars")).unwrap();
+    fs::write(fixture.dir.join("infra/prod.tfvars"), "# fixture\n").unwrap();
+    let out = preflight(&fixture);
+    assert!(out.status.success(), "{}", text(&out));
 }
 
 #[test]
