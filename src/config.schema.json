@@ -584,7 +584,7 @@
           "type": "string"
         },
         "allow_destroy": {
-          "description": "Allow a plan that destroys resources. Default false; enforcement ships separately.",
+          "description": "Allow a plan that destroys or replaces resources. Default false: destroy/replace plans fail before apply.",
           "type": "boolean",
           "default": false
         },
@@ -594,7 +594,7 @@
           "minimum": 1
         },
         "outputs_file": {
-          "description": "Path for `terraform output -json` after apply.",
+          "description": "Repo-relative or `{work}` path for `terraform output -json` after apply. Written atomically with mode 0600.",
           "type": "string"
         },
         "extra_args": {

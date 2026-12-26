@@ -122,6 +122,10 @@ services:
 
 `dir` is required and must stay inside the repository. `binary` defaults to `terraform`; set `tofu` to use OpenTofu. Non-local targets are refused: this deployer runs on the machine that runs `deliver`.
 
+By default `allow_destroy` is `false`. After `plan`, Delivery Boy inspects `show -json` and refuses apply when any resource action includes `delete` (including replace). The error lists those resource addresses. Set `allow_destroy: true` only when that destroy or replace is intended.
+
+When `outputs_file` is set (repo-relative or under `{work}`), a successful apply writes `output -json` to that path with mode `0600`. Output values are not printed.
+
 ## `commands`
 
 Run explicit local and SSH steps when a built-in deployer does not cover a small project-specific need.

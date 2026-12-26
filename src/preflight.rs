@@ -73,6 +73,10 @@ fn tools_needed(plan: &[ServicePlan]) -> BTreeSet<String> {
                         tools.insert("ssh".into());
                     }
                 }
+                StepKind::TerraformGuard { binary, .. }
+                | StepKind::TerraformOutputs { binary, .. } => {
+                    tools.insert(binary.clone());
+                }
             }
         }
     }
