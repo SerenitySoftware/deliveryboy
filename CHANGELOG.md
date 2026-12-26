@@ -1,13 +1,22 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 — 2026-12-26
 
 ### Added
 
-- Add a `terraform` deployer that runs Terraform or OpenTofu `init`, `plan`, and `apply` on a `method: local` target.
-- Refuse Terraform destroy or replace plans unless `allow_destroy: true`, and write `outputs_file` from `terraform output -json` with mode `0600`.
-- Check `terraform` services in `deliver preflight`: the root and its var and backend files exist, env secrets resolve, the binary answers `version`, and `init -backend=false` plus `validate` pass within a time limit. `preflight_init: true` runs a full `init` instead.
-- Detect Terraform roots in `deliver init` with a `method: local` target scaffold, document the `terraform` deployer in the public docs, and add `examples/terraform/.deliver.yml`.
+- Add a `terraform` deployer that runs Terraform or OpenTofu `init`, `plan`, and `apply` on a `method: local` target (#101).
+- Refuse Terraform destroy or replace plans unless `allow_destroy: true`, and write `outputs_file` from `terraform output -json` with mode `0600` (#102).
+- Check `terraform` services in `deliver preflight`: the root and its var and backend files exist, env secrets resolve, the binary answers `version`, and `init -backend=false` plus `validate` pass within a time limit. `preflight_init: true` runs a full `init` instead (#103).
+- Record Terraform apply history in `.deliver/history.tsv` for `deliver status` and `deliver history`, redact secrets in `deliver plan`, and explicitly refuse automatic `deliver rollback` for Terraform services (#104).
+- Detect Terraform roots in `deliver init` with a `method: local` target scaffold, document the `terraform` deployer in the public docs, and add `examples/terraform/.deliver.yml` (#105).
+
+### Changed
+
+- Add a pricing page and align Teams signup and billing copy on the public docs site (#97, #99, #100).
+
+### Fixed
+
+- Retry macOS `openrsync` exit 16 on dropped tarball uploads (#98).
 
 ## 0.4.5 — 2026-12-17
 
