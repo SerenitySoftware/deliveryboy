@@ -12,13 +12,19 @@
 //!       app_version: "{version}"
 //!     backend_config: [backend.hcl]
 //!     lock_timeout: 5m
+//!     allow_destroy: false
+//!     outputs_file: tf-outputs.json
 //! ```
 
 use super::{cfg_bool, cfg_str, PlanContext, PlannedStep};
 use crate::remote::shell_quote;
+use crate::secrets::redact::scrub;
 use anyhow::{bail, Context, Result};
 use serde_yaml::Value;
-use std::path::{Component, Path};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 
 const DEFAULT_BINARY: &str = "terraform";
 const DEFAULT_LOCK_TIMEOUT: &str = "5m";
@@ -224,12 +230,47 @@ fn repo_relative(path: &str, what: &str) -> Result<String> {
     Ok(path.to_string())
 }
 
-fn optional_repo_path(cfg: &Value, key: &str) -> Result<Option<String>> {
-    match cfg_str(cfg, key) {
-        Some(path) => Ok(Some(repo_relative(&path, key)?)),
-        None if cfg.get(key).is_some() => bail!("terraform: `{key}` must be a string"),
+/// `outputs_file` may be repo-relative or a `{work}/…` scratch path.
+fn optional_outputs_path(cfg: &Value) -> Result<Option<String>> {
+    match cfg_str(cfg, "outputs_file") {
+        Some(path) => Ok(Some(outputs_path_template(&path)?)),
+        None if cfg.get("outputs_file").is_some() => {
+            bail!("terraform: `outputs_file` must be a string")
+        }
         None => Ok(None),
     }
+}
+
+fn outputs_path_template(path: &str) -> Result<String> {
+    if path.is_empty() {
+        bail!("terraform: `outputs_file` must be a non-empty path");
+    }
+    if path.contains('\0') || path.chars().any(char::is_control) {
+        bail!("terraform: `outputs_file` contains a control character");
+    }
+    if path.split(['/', '\\']).any(|part| part == "..") {
+        bail!("terraform: `outputs_file` must not contain '..' ({path})");
+    }
+    if path == "{work}" || path.starts_with("{work}/") || path.starts_with("{work}\\") {
+        return Ok(path.to_string());
+    }
+    repo_relative(path, "outputs_file")
+}
+
+fn resolve_outputs_file(template: &str, ctx: &PlanContext) -> Result<String> {
+    let expanded = expand(template, ctx).replace("{service}", &ctx.service);
+    if expanded.split(['/', '\\']).any(|part| part == "..") {
+        bail!("terraform: `outputs_file` must not contain '..'");
+    }
+    let path = PathBuf::from(&expanded);
+    if path.is_absolute() {
+        let work = PathBuf::from(ctx.work_dir());
+        if !path.starts_with(&work) {
+            bail!("terraform: `outputs_file` must be repo-relative or under {{work}} ({expanded})");
+        }
+        return Ok(expanded);
+    }
+    Ok(ctx.repo_root.join(path).to_string_lossy().into_owned())
 }
 
 pub fn parse_config(cfg: &Value) -> Result<TerraformConfig> {
@@ -324,7 +365,7 @@ pub fn parse_config(cfg: &Value) -> Result<TerraformConfig> {
         None => None,
     };
 
-    let outputs_file = optional_repo_path(cfg, "outputs_file")?;
+    let outputs_file = optional_outputs_path(cfg)?;
 
     let extra_args = string_list(cfg, "extra_args")?;
 
@@ -414,9 +455,6 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
     }
 
     let parsed = parse_config(cfg)?;
-    // Keep the parsed flag so later PRs can refuse destroy plans.
-    let _ = parsed.allow_destroy;
-    let _ = &parsed.outputs_file;
 
     let plan_file = expand(&parsed.plan_file, ctx).replace("{service}", &ctx.service);
     if plan_file.split(['/', '\\']).any(|part| part == "..") {
@@ -509,6 +547,15 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
         plan_secret,
     ));
 
+    if !parsed.allow_destroy {
+        steps.push(PlannedStep::terraform_guard(
+            format!("{} destroy guard ({})", parsed.binary, parsed.dir),
+            parsed.binary.clone(),
+            plan_file.clone(),
+            parsed.dir.clone(),
+        ));
+    }
+
     let mut apply = format!(
         "{env}{} apply -input=false -auto-approve -lock-timeout={}",
         parsed.binary,
@@ -527,7 +574,169 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
         secret,
     ));
 
+    if let Some(template) = &parsed.outputs_file {
+        let outputs_file = resolve_outputs_file(template, ctx)?;
+        steps.push(PlannedStep::terraform_outputs(
+            format!("{} outputs ({})", parsed.binary, outputs_file),
+            parsed.binary.clone(),
+            outputs_file,
+            parsed.dir.clone(),
+        ));
+    }
+
     Ok(steps)
+}
+
+/// Resource addresses whose plan actions include `delete`.
+pub fn destroy_addresses(plan_json: &str) -> Result<Vec<String>> {
+    let value: serde_json::Value =
+        serde_json::from_str(plan_json).context("terraform: plan JSON is not valid JSON")?;
+    let mut addresses = Vec::new();
+    let Some(changes) = value.get("resource_changes").and_then(|v| v.as_array()) else {
+        return Ok(addresses);
+    };
+    for change in changes {
+        let Some(actions) = change.pointer("/change/actions").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        if actions
+            .iter()
+            .any(|action| action.as_str() == Some("delete"))
+        {
+            let address = change
+                .get("address")
+                .and_then(|v| v.as_str())
+                .unwrap_or("<unknown>");
+            addresses.push(address.to_string());
+        }
+    }
+    Ok(addresses)
+}
+
+fn destroy_refusal(addresses: &[String]) -> String {
+    let mut msg = String::from(
+        "terraform: plan would destroy or replace resources, and allow_destroy is false:\n",
+    );
+    for address in addresses {
+        msg.push_str("  - ");
+        msg.push_str(address);
+        msg.push('\n');
+    }
+    msg.push_str("Review the plan, or set allow_destroy: true if this is intended.");
+    msg
+}
+
+fn run_terraform(binary: &str, args: &[&str], cwd: &str) -> Result<std::process::Output> {
+    Command::new(binary)
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .with_context(|| format!("terraform: failed to run {binary}"))
+}
+
+fn print_scrubbed(bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    for line in String::from_utf8_lossy(bytes).lines() {
+        eprintln!("{}", scrub(line));
+    }
+}
+
+/// Run `<binary> show -json <plan_file>` and refuse destroy/replace actions.
+///
+/// Returns `Ok(None)` when the plan is safe to apply, or `Ok(Some(reason))`
+/// when the step should fail. Spawn errors stay `Err`.
+pub fn run_destroy_guard(
+    binary: &str,
+    plan_file: &str,
+    cwd: &str,
+    _json_mode: bool,
+) -> Result<Option<String>> {
+    let output = run_terraform(binary, &["show", "-json", plan_file], cwd)?;
+    if !output.status.success() {
+        print_scrubbed(&output.stderr);
+        return Ok(Some(format!(
+            "{binary} show -json {plan_file} failed with {}",
+            output.status
+        )));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let addresses = match destroy_addresses(&stdout) {
+        Ok(addresses) => addresses,
+        Err(err) => {
+            return Ok(Some(scrub(&format!("{err:#}"))));
+        }
+    };
+    if addresses.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(destroy_refusal(&addresses)))
+}
+
+fn write_outputs_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "outputs.json".into());
+    let tmp = path.with_file_name(format!(".{file_name}.tmp"));
+    {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+    }
+    fs::rename(&tmp, path).with_context(|| {
+        let _ = fs::remove_file(&tmp);
+        format!("terraform: could not write outputs file {}", path.display())
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+/// Run `<binary> output -json` and write the JSON to `outputs_file`.
+pub fn run_outputs_export(
+    binary: &str,
+    outputs_file: &str,
+    cwd: &str,
+    json_mode: bool,
+) -> Result<Option<String>> {
+    let output = run_terraform(binary, &["output", "-json"], cwd)?;
+    if !output.status.success() {
+        print_scrubbed(&output.stderr);
+        return Ok(Some(format!(
+            "{binary} output -json failed with {}",
+            output.status
+        )));
+    }
+    if serde_json::from_slice::<serde_json::Value>(&output.stdout).is_err() {
+        return Ok(Some(format!("{binary} output -json did not return JSON")));
+    }
+    write_outputs_atomic(Path::new(outputs_file), &output.stdout)?;
+    if !json_mode {
+        println!("        wrote Terraform outputs to {outputs_file} (mode 600, contents hidden)");
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -547,12 +756,19 @@ mod tests {
         }
     }
 
+    fn command_steps(steps: &[PlannedStep]) -> Vec<&PlannedStep> {
+        steps
+            .iter()
+            .filter(|step| matches!(step.kind, StepKind::Command { .. }))
+            .collect()
+    }
+
     #[test]
     fn defaults_compile_init_plan_apply() {
         let fixture = local_ctx();
         let cfg: Value = serde_yaml::from_str("dir: infra/terraform\n").unwrap();
         let steps = compile(&cfg, &fixture.ctx).unwrap();
-        assert_eq!(steps.len(), 4, "{steps:?}");
+        assert_eq!(steps.len(), 5, "{steps:?}");
 
         let (mkdir, _) = command_of(&steps[0]);
         assert!(mkdir.starts_with("mkdir -p "), "{mkdir}");
@@ -571,7 +787,20 @@ mod tests {
         );
         assert!(plan.contains("fixture-service-tfplan"), "{plan}");
 
-        let (apply, cwd) = command_of(&steps[3]);
+        match &steps[3].kind {
+            StepKind::TerraformGuard {
+                binary,
+                plan_file,
+                cwd,
+            } => {
+                assert_eq!(binary, "terraform");
+                assert_eq!(cwd, "infra/terraform");
+                assert!(plan_file.contains("fixture-service-tfplan"), "{plan_file}");
+            }
+            other => panic!("expected destroy guard, got {other:?}"),
+        }
+
+        let (apply, cwd) = command_of(&steps[4]);
         assert_eq!(cwd, Some("infra/terraform"));
         assert!(
             apply.contains("terraform apply -input=false -auto-approve"),
@@ -585,9 +814,10 @@ mod tests {
         let fixture = local_ctx();
         let cfg: Value = serde_yaml::from_str("dir: infra\nbinary: tofu\n").unwrap();
         let steps = compile(&cfg, &fixture.ctx).unwrap();
-        let (init, _) = command_of(&steps[1]);
+        let commands = command_steps(&steps);
+        let (init, _) = command_of(commands[1]);
         assert!(init.contains("tofu init -input=false"), "{init}");
-        let (plan, _) = command_of(&steps[2]);
+        let (plan, _) = command_of(commands[2]);
         assert!(
             plan.starts_with("tofu plan") || plan.contains(" tofu plan"),
             "{plan}"
@@ -599,7 +829,7 @@ mod tests {
         let fixture = local_ctx();
         let cfg: Value = serde_yaml::from_str("dir: infra\nworkspace: staging\n").unwrap();
         let steps = compile(&cfg, &fixture.ctx).unwrap();
-        assert_eq!(steps.len(), 5);
+        assert_eq!(steps.len(), 6);
         let (ws, cwd) = command_of(&steps[2]);
         assert_eq!(cwd, Some("infra"));
         assert!(
@@ -729,7 +959,11 @@ extra_args: [-compact-warnings, -no-color]
         )
         .unwrap();
         let steps = compile(&cfg, &fixture.ctx).unwrap();
-        let (apply, _) = command_of(&steps[3]);
+        let apply_step = steps
+            .iter()
+            .find(|step| step.label.contains("apply"))
+            .expect("apply step");
+        let (apply, _) = command_of(apply_step);
         let flag_pos = apply.find("-compact-warnings").expect("{apply}");
         let color_pos = apply.find("-no-color").expect("{apply}");
         let plan_pos = apply.find("fixture-service-tfplan").expect("{apply}");
@@ -762,7 +996,59 @@ vars:
         assert!(!steps[1].secret);
         assert!(steps[2].secret);
         assert!(!steps[2].label.contains("super-secret-token-value"));
-        assert!(!steps[3].secret);
+        let apply = steps
+            .iter()
+            .find(|step| step.label.contains("apply"))
+            .expect("apply step");
+        assert!(!apply.secret);
+    }
+
+    #[test]
+    fn allow_destroy_skips_the_guard_step() {
+        let fixture = local_ctx();
+        let cfg: Value = serde_yaml::from_str("dir: infra\nallow_destroy: true\n").unwrap();
+        let steps = compile(&cfg, &fixture.ctx).unwrap();
+        assert!(
+            steps
+                .iter()
+                .all(|step| !matches!(step.kind, StepKind::TerraformGuard { .. })),
+            "{steps:?}"
+        );
+        assert!(steps.iter().any(|step| step.label.contains("apply")));
+    }
+
+    #[test]
+    fn outputs_file_adds_an_export_step() {
+        let fixture = local_ctx();
+        let cfg: Value =
+            serde_yaml::from_str("dir: infra\noutputs_file: tf-outputs.json\n").unwrap();
+        let steps = compile(&cfg, &fixture.ctx).unwrap();
+        match &steps.last().unwrap().kind {
+            StepKind::TerraformOutputs { outputs_file, .. } => {
+                assert!(outputs_file.ends_with("tf-outputs.json"), "{outputs_file}");
+            }
+            other => panic!("expected outputs export, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn destroy_addresses_lists_delete_and_replace() {
+        let json = r#"{
+          "resource_changes": [
+            {"address": "null_resource.keep", "change": {"actions": ["create"]}},
+            {"address": "null_resource.gone", "change": {"actions": ["delete"]}},
+            {"address": "null_resource.replace", "change": {"actions": ["delete", "create"]}},
+            {"address": "null_resource.rebuild", "change": {"actions": ["create", "delete"]}}
+          ]
+        }"#;
+        assert_eq!(
+            destroy_addresses(json).unwrap(),
+            vec![
+                "null_resource.gone".to_string(),
+                "null_resource.replace".to_string(),
+                "null_resource.rebuild".to_string()
+            ]
+        );
     }
 
     #[test]

@@ -598,6 +598,36 @@ fn run_step(
             crate::tarball_ship::ship_tarball(target, host, src, dest, non_interactive, json_mode)
                 .map(Into::into)
         }
+        StepKind::TerraformGuard {
+            binary,
+            plan_file,
+            cwd,
+        } => {
+            match crate::deployers::terraform::run_destroy_guard(binary, plan_file, cwd, json_mode)?
+            {
+                None => Ok(true.into()),
+                Some(failure) => Ok(StepResult {
+                    ok: false,
+                    failure: Some(failure),
+                }),
+            }
+        }
+        StepKind::TerraformOutputs {
+            binary,
+            outputs_file,
+            cwd,
+        } => match crate::deployers::terraform::run_outputs_export(
+            binary,
+            outputs_file,
+            cwd,
+            json_mode,
+        )? {
+            None => Ok(true.into()),
+            Some(failure) => Ok(StepResult {
+                ok: false,
+                failure: Some(failure),
+            }),
+        },
     }
 }
 

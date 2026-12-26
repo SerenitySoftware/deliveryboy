@@ -125,6 +125,21 @@ pub enum StepKind {
         src: String,
         dest: String,
     },
+    /// Inspect a saved Terraform plan in-process (`show -json`) and refuse
+    /// destroy/replace actions when `allow_destroy` is false. Parsing stays
+    /// inside the CLI so macOS, Linux, and Windows do not need `jq`.
+    TerraformGuard {
+        binary: String,
+        plan_file: String,
+        cwd: String,
+    },
+    /// Capture `terraform output -json` after apply and write it atomically.
+    /// Output values stay out of logs.
+    TerraformOutputs {
+        binary: String,
+        outputs_file: String,
+        cwd: String,
+    },
 }
 
 /// A long-lived config file on the target that a step overwrites, carried
@@ -505,6 +520,68 @@ impl PlannedStep {
         }
     }
 
+    /// Inspect a saved Terraform plan and refuse destroy/replace actions.
+    pub fn terraform_guard(
+        label: impl Into<String>,
+        binary: impl Into<String>,
+        plan_file: impl Into<String>,
+        cwd: impl Into<String>,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            kind: StepKind::TerraformGuard {
+                binary: binary.into(),
+                plan_file: plan_file.into(),
+                cwd: cwd.into(),
+            },
+            rollback: None,
+            rollback_hint: None,
+            unwind_cleanup: None,
+            cleanup: false,
+            secret: false,
+            upload_lock: false,
+            live_config: None,
+            release_state: None,
+            ingress_state: None,
+            log_source: None,
+            nginx_log_default: false,
+            remote_tools: Vec::new(),
+            cert_domains: Vec::new(),
+            compose_project: None,
+        }
+    }
+
+    /// Write Terraform outputs JSON after apply, without logging values.
+    pub fn terraform_outputs(
+        label: impl Into<String>,
+        binary: impl Into<String>,
+        outputs_file: impl Into<String>,
+        cwd: impl Into<String>,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            kind: StepKind::TerraformOutputs {
+                binary: binary.into(),
+                outputs_file: outputs_file.into(),
+                cwd: cwd.into(),
+            },
+            rollback: None,
+            rollback_hint: None,
+            unwind_cleanup: None,
+            cleanup: false,
+            secret: true,
+            upload_lock: false,
+            live_config: None,
+            release_state: None,
+            ingress_state: None,
+            log_source: None,
+            nginx_log_default: false,
+            remote_tools: Vec::new(),
+            cert_domains: Vec::new(),
+            compose_project: None,
+        }
+    }
+
     /// Serialize this step against other local `deliver` uploads sharing the
     /// same machine's uplink.
     pub fn with_upload_lock(mut self) -> Self {
@@ -634,6 +711,8 @@ impl PlannedStep {
             StepKind::WriteFile { .. } => "write",
             StepKind::ShipImage { .. } => "ssh-layers",
             StepKind::ShipTarball { .. } => "rsync",
+            StepKind::TerraformGuard { .. } => "terraform-guard",
+            StepKind::TerraformOutputs { .. } => "terraform-outputs",
         }
     }
 
@@ -653,6 +732,18 @@ impl PlannedStep {
                     "rsync --partial --inplace -p {src} → {} → {dest}",
                     crate::tarball_ship::part_path(dest)
                 )
+            }
+            StepKind::TerraformGuard {
+                binary, plan_file, ..
+            } => {
+                format!("{binary} show -json {plan_file}")
+            }
+            StepKind::TerraformOutputs {
+                binary,
+                outputs_file,
+                ..
+            } => {
+                format!("{binary} output -json → {outputs_file} (mode 600, contents hidden)")
             }
         }
     }

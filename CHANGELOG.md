@@ -5,6 +5,7 @@
 ### Added
 
 - Add a `terraform` deployer that runs Terraform or OpenTofu `init`, `plan`, and `apply` on a `method: local` target.
+- Refuse Terraform destroy or replace plans unless `allow_destroy: true`, and write `outputs_file` from `terraform output -json` with mode `0600`.
 
 ## 0.4.5 — 2026-12-17
 
