@@ -498,6 +498,16 @@ fn plan_parent(plan_file: &str) -> String {
         .unwrap_or_else(|| ".".into())
 }
 
+fn next_secret_var_env(existing: &[(String, String)], index: &mut usize) -> String {
+    loop {
+        let candidate = format!("DELIVER_TF_SECRET_VAR_{}", *index);
+        *index += 1;
+        if !existing.iter().any(|(k, _)| k == &candidate) {
+            return candidate;
+        }
+    }
+}
+
 fn mark_secret(mut step: PlannedStep, secret: bool) -> PlannedStep {
     if secret {
         step.secret = true;
@@ -583,38 +593,26 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
     for path in &parsed.var_files {
         plan.push_str(&format!(" {}", shell_quote(&format!("-var-file={path}"))));
     }
-    let mut secret_vars = serde_json::Map::new();
-    let mut plain_vars = Vec::new();
+    let mut plan_env = env_pairs.clone();
+    let mut plan_secret = secret;
+    let mut secret_var_index = 0usize;
     for (name, raw) in &parsed.vars {
         let value = expand_value(raw, ctx)?;
         if raw.contains("{secret:") {
-            secret_vars.insert(name.clone(), serde_json::Value::String(value));
+            plan_secret = true;
+            let env_key = next_secret_var_env(&plan_env, &mut secret_var_index);
+            plan_env.push((env_key.clone(), value));
+            // Pass the value through a non-serialized process env var so
+            // Terraform still parses `-var=<name>=<value>` with its native
+            // type-directed rules (string vs HCL map/list/object) and `-var`
+            // precedence, without putting secret values into the plan string.
+            plan.push_str(&format!(" \"-var={name}=${{{env_key}}}\""));
         } else {
-            plain_vars.push((name.as_str(), value));
+            plan.push_str(&format!(
+                " {}",
+                shell_quote(&format!("-var={name}={value}"))
+            ));
         }
-    }
-    let plan_secret = secret || !secret_vars.is_empty();
-    if !secret_vars.is_empty() {
-        let secret_vars_file =
-            format!("{}/{}-secret-vars.tfvars.json", ctx.work_dir(), ctx.service);
-        let content = serde_json::to_string_pretty(&serde_json::Value::Object(secret_vars))
-            .context("terraform: failed to serialize secret vars")?;
-        steps.push(PlannedStep::write_file(
-            format!("write secret vars ({})", parsed.dir),
-            secret_vars_file.clone(),
-            0o600,
-            content,
-        ));
-        plan.push_str(&format!(
-            " {}",
-            shell_quote(&format!("-var-file={secret_vars_file}"))
-        ));
-    }
-    for (name, value) in plain_vars {
-        plan.push_str(&format!(
-            " {}",
-            shell_quote(&format!("-var={name}={value}"))
-        ));
     }
     for target in &parsed.targets {
         plan.push_str(&format!(" {}", shell_quote(&format!("-target={target}"))));
@@ -631,7 +629,7 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
             plan,
             parsed.dir.clone(),
         )
-        .with_env(env_pairs.clone()),
+        .with_env(plan_env),
         plan_secret,
     ));
 
@@ -1092,11 +1090,17 @@ extra_args: [-compact-warnings, -no-color]
     }
 
     #[test]
-    fn secret_in_vars_uses_write_file_and_keeps_secret_out_of_command_and_json() {
+    fn secret_in_vars_uses_env_indirection_and_keeps_secret_out_of_command_and_json() {
         let mut fixture = local_ctx();
         std::fs::write(
             fixture.ctx.repo_root.join(".env.test"),
-            "TF_API_TOKEN=super'secret-token-value\nTF_SHORT=ab12\n",
+            concat!(
+                "TF_API_TOKEN=super'secret-token-value\n",
+                "TF_SHORT=ab12\n",
+                "TF_MAP={token=\"dummy-value\"}\n",
+                "TF_LIST=[\"alpha\",\"beta\"]\n",
+                "TF_OBJ={host=\"db.internal\",port=5432}\n",
+            ),
         )
         .unwrap();
         fixture.ctx.secrets = std::rc::Rc::new(crate::secrets::Resolver::new(
@@ -1108,57 +1112,114 @@ extra_args: [-compact-warnings, -no-color]
         let cfg: Value = serde_yaml::from_str(
             r#"
 dir: infra
+env:
+  DELIVER_TF_SECRET_VAR_0: user-provided
 vars:
   api_token: "{secret:TF_API_TOKEN}"
   short_pin: "{secret:TF_SHORT}"
+  credentials: "{secret:TF_MAP}"
+  items: "{secret:TF_LIST}"
+  endpoint: "{secret:TF_OBJ}"
   app_version: "{version}"
 "#,
         )
         .unwrap();
         let steps = compile(&cfg, &fixture.ctx).unwrap();
         assert!(!steps[1].secret);
-        let write_step = steps
-            .iter()
-            .find(|step| matches!(step.kind, StepKind::WriteFile { .. }))
-            .expect("secret vars write step");
-        assert!(write_step.secret);
-        assert!(!write_step.label.contains("super'secret-token-value"));
-        assert!(!write_step.detail().contains("super'secret-token-value"));
-        assert!(!write_step.detail().contains("ab12"));
-        match &write_step.kind {
-            StepKind::WriteFile {
-                path,
-                mode,
-                content,
-            } => {
-                assert_eq!(*mode, 0o600);
-                assert!(path.ends_with("fixture-service-secret-vars.tfvars.json"));
-                let parsed: serde_json::Value = serde_json::from_str(content).unwrap();
-                assert_eq!(parsed["api_token"], "super'secret-token-value");
-                assert_eq!(parsed["short_pin"], "ab12");
-            }
-            other => panic!("expected WriteFile, got {other:?}"),
-        }
+        assert!(
+            steps
+                .iter()
+                .all(|step| !matches!(step.kind, StepKind::WriteFile { .. })),
+            "secret vars should bind via -var env indirection, not JSON WriteFile"
+        );
         let plan_step = steps
             .iter()
             .find(|step| step.label.contains("terraform plan"))
             .expect("plan step");
         assert!(plan_step.secret);
-        let (plan_cmd, _) = command_of(plan_step);
-        assert!(plan_cmd.contains("-var-file="), "{plan_cmd}");
+        let StepKind::Command {
+            command: plan_cmd,
+            env: plan_env,
+            ..
+        } = &plan_step.kind
+        else {
+            panic!("expected Command plan step");
+        };
+        assert!(
+            plan_cmd.contains("\"-var=api_token=${DELIVER_TF_SECRET_VAR_1}\""),
+            "{plan_cmd}"
+        );
+        assert!(
+            plan_cmd.contains("\"-var=short_pin=${DELIVER_TF_SECRET_VAR_2}\""),
+            "{plan_cmd}"
+        );
+        assert!(
+            plan_cmd.contains("\"-var=credentials=${DELIVER_TF_SECRET_VAR_3}\""),
+            "{plan_cmd}"
+        );
+        assert!(
+            plan_cmd.contains("\"-var=items=${DELIVER_TF_SECRET_VAR_4}\""),
+            "{plan_cmd}"
+        );
+        assert!(
+            plan_cmd.contains("\"-var=endpoint=${DELIVER_TF_SECRET_VAR_5}\""),
+            "{plan_cmd}"
+        );
         assert!(plan_cmd.contains("app_version=1.0.0"), "{plan_cmd}");
-        assert!(!plan_cmd.contains("super'secret-token-value"), "{plan_cmd}");
-        assert!(!plan_cmd.contains("ab12"), "{plan_cmd}");
+
+        let secrets = [
+            "super'secret-token-value",
+            "ab12",
+            "dummy-value",
+            "alpha",
+            "db.internal",
+        ];
+        for secret in secrets {
+            assert!(!plan_cmd.contains(secret), "{secret} leaked in {plan_cmd}");
+        }
+
+        let env_map: std::collections::BTreeMap<&str, &str> = plan_env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(
+            env_map.get("DELIVER_TF_SECRET_VAR_0"),
+            Some(&"user-provided")
+        );
+        assert_eq!(
+            env_map.get("DELIVER_TF_SECRET_VAR_1"),
+            Some(&"super'secret-token-value")
+        );
+        assert_eq!(env_map.get("DELIVER_TF_SECRET_VAR_2"), Some(&"ab12"));
+        assert_eq!(
+            env_map.get("DELIVER_TF_SECRET_VAR_3"),
+            Some(&"{token=\"dummy-value\"}")
+        );
+        assert_eq!(
+            env_map.get("DELIVER_TF_SECRET_VAR_4"),
+            Some(&"[\"alpha\",\"beta\"]")
+        );
+        assert_eq!(
+            env_map.get("DELIVER_TF_SECRET_VAR_5"),
+            Some(&"{host=\"db.internal\",port=5432}")
+        );
 
         let json = serde_json::to_string_pretty(&steps).unwrap();
-        assert!(!json.contains("super'secret-token-value"), "{json}");
-        assert!(!json.contains("ab12"), "{json}");
+        for secret in secrets {
+            assert!(!json.contains(secret), "{secret} leaked in {json}");
+        }
 
         let apply = steps
             .iter()
             .find(|step| step.label.contains("apply"))
             .expect("apply step");
         assert!(!apply.secret);
+        if let StepKind::Command { env, .. } = &apply.kind {
+            assert!(
+                !env.iter().any(|(k, _)| k == "DELIVER_TF_SECRET_VAR_1"),
+                "apply should not inherit plan-only secret var bindings: {env:?}"
+            );
+        }
     }
 
     #[test]

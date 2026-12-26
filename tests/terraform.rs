@@ -596,7 +596,10 @@ fn plan_and_plan_json_never_print_secret_vars_or_env_values() {
     let plan_out = fixture.run(&["plan"]);
     let plan_body = text(&plan_out);
     assert!(plan_out.status.success(), "{plan_body}");
-    assert!(plan_body.contains("contents hidden"), "{plan_body}");
+    assert!(
+        plan_body.contains("-var=api_key=${DELIVER_TF_SECRET_VAR_0}"),
+        "{plan_body}"
+    );
     for secret in secrets {
         assert!(
             !plan_body.contains(secret),
@@ -632,8 +635,8 @@ fn plan_and_plan_json_never_print_secret_vars_or_env_values() {
         "plan did not receive secret env:\n{log}"
     );
     assert!(
-        log.contains("var'secret-token-99") && log.contains("s3cr"),
-        "plan did not receive secret var-file:\n{log}"
+        log.contains("-var=api_key=var'secret-token-99") && log.contains("-var=short_pin=s3cr"),
+        "plan did not receive secret -var arguments:\n{log}"
     );
 }
 
@@ -698,5 +701,274 @@ fn successful_apply_is_recorded_when_outputs_cannot_be_written() {
     assert_eq!(
         parsed[0]["history"][0]["sha"],
         "1234567890abcdef1234567890abcdef12345678"
+    );
+}
+
+#[test]
+fn secret_collection_and_string_vars_preserve_terraform_var_semantics() {
+    let fixture = Fixture::new("secret-collections-shim");
+    fixture.shim("clean");
+    fs::write(
+        fixture.dir.join(".env.tf"),
+        concat!(
+            "DUMMY_STR=str'with$meta and spaces\n",
+            "DUMMY_RAW_BRACES={literal-string-not-map}\n",
+            "DUMMY_MAP={token=\"dummy-map-token\"}\n",
+            "DUMMY_LIST=[\"alpha-secret\",\"beta-secret\"]\n",
+            "DUMMY_OBJ={host=\"db.internal.test\",port=5432}\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        fixture.dir.join(".deliver.yml"),
+        concat!(
+            "version: 1\n",
+            "app: demo-secret-collections\n",
+            "secrets:\n",
+            "  providers:\n",
+            "    - file: .env.tf\n",
+            "  vars:\n",
+            "    DUMMY_STR: {required: true}\n",
+            "    DUMMY_RAW_BRACES: {required: true}\n",
+            "    DUMMY_MAP: {required: true}\n",
+            "    DUMMY_LIST: {required: true}\n",
+            "    DUMMY_OBJ: {required: true}\n",
+            "defaults: {target: local}\n",
+            "targets:\n",
+            "  local: {method: local, dir: .}\n",
+            "services:\n",
+            "  infra:\n",
+            "    deployer: terraform\n",
+            "    config:\n",
+            "      dir: infra\n",
+            "      vars:\n",
+            "        api_token: \"{secret:DUMMY_STR}\"\n",
+            "        raw_braces: \"{secret:DUMMY_RAW_BRACES}\"\n",
+            "        credentials: \"{secret:DUMMY_MAP}\"\n",
+            "        items: \"{secret:DUMMY_LIST}\"\n",
+            "        endpoint: \"{secret:DUMMY_OBJ}\"\n",
+        ),
+    )
+    .unwrap();
+
+    let secrets = [
+        "str'with$meta and spaces",
+        "{literal-string-not-map}",
+        "dummy-map-token",
+        "alpha-secret",
+        "beta-secret",
+        "db.internal.test",
+    ];
+
+    for args in [vec!["plan"], vec!["plan", "--json"]] {
+        let out = fixture.run(&args);
+        let body = text(&out);
+        assert!(out.status.success(), "{args:?}:\n{body}");
+        for secret in secrets {
+            assert!(
+                !body.contains(secret),
+                "secret '{secret}' leaked into {args:?}:\n{body}"
+            );
+        }
+    }
+
+    let deploy_out = deploy(&fixture);
+    let deploy_body = text(&deploy_out);
+    assert!(deploy_out.status.success(), "{deploy_body}");
+    for secret in secrets {
+        assert!(
+            !deploy_body.contains(secret),
+            "secret '{secret}' leaked into `deliver deploy`:\n{deploy_body}"
+        );
+    }
+
+    let log = fixture.log();
+    assert!(
+        log.contains("-var=api_token=str'with$meta and spaces"),
+        "{log}"
+    );
+    assert!(
+        log.contains("-var=raw_braces={literal-string-not-map}"),
+        "{log}"
+    );
+    assert!(
+        log.contains("-var=credentials={token=\"dummy-map-token\"}"),
+        "{log}"
+    );
+    assert!(
+        log.contains("-var=items=[\"alpha-secret\",\"beta-secret\"]"),
+        "{log}"
+    );
+    assert!(
+        log.contains("-var=endpoint={host=\"db.internal.test\",port=5432}"),
+        "{log}"
+    );
+}
+
+#[test]
+fn real_terraform_parses_secret_strings_maps_lists_and_objects_provider_free() {
+    match Command::new("terraform").arg("version").output() {
+        Ok(out) if out.status.success() => {}
+        _ => {
+            eprintln!("skipping real_terraform test: terraform binary not available on PATH");
+            return;
+        }
+    }
+
+    let fixture = Fixture::new("real-tf-secret-types");
+    // Do not install the fake shim so `deliver` invokes the real `terraform` on PATH.
+    fs::write(
+        fixture.dir.join("infra/main.tf"),
+        r#"
+variable "api_token" {
+  type = string
+}
+
+variable "raw_braces" {
+  type = string
+}
+
+variable "credentials" {
+  type = map(string)
+}
+
+variable "items" {
+  type = list(string)
+}
+
+variable "endpoint" {
+  type = object({
+    host = string
+    port = number
+  })
+}
+
+output "api_token" {
+  value     = var.api_token
+  sensitive = true
+}
+
+output "raw_braces" {
+  value     = var.raw_braces
+  sensitive = true
+}
+
+output "credentials" {
+  value     = var.credentials
+  sensitive = true
+}
+
+output "items" {
+  value     = var.items
+  sensitive = true
+}
+
+output "endpoint" {
+  value     = var.endpoint
+  sensitive = true
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        fixture.dir.join("infra/defaults.tfvars"),
+        "credentials = { token = \"default-placeholder\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        fixture.dir.join(".env.tf"),
+        concat!(
+            "DUMMY_STR=str'with$meta and spaces\n",
+            "DUMMY_RAW_BRACES={literal-string-not-map}\n",
+            "DUMMY_MAP={token=\"dummy-map-token\"}\n",
+            "DUMMY_LIST=[\"alpha-secret\",\"beta-secret\"]\n",
+            "DUMMY_OBJ={host=\"db.internal.test\",port=5432}\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        fixture.dir.join(".deliver.yml"),
+        concat!(
+            "version: 1\n",
+            "app: demo-real-tf\n",
+            "secrets:\n",
+            "  providers:\n",
+            "    - file: .env.tf\n",
+            "  vars:\n",
+            "    DUMMY_STR: {required: true}\n",
+            "    DUMMY_RAW_BRACES: {required: true}\n",
+            "    DUMMY_MAP: {required: true}\n",
+            "    DUMMY_LIST: {required: true}\n",
+            "    DUMMY_OBJ: {required: true}\n",
+            "defaults: {target: local}\n",
+            "targets:\n",
+            "  local: {method: local, dir: .}\n",
+            "services:\n",
+            "  infra:\n",
+            "    deployer: terraform\n",
+            "    config:\n",
+            "      dir: infra\n",
+            "      var_files: [defaults.tfvars]\n",
+            "      outputs_file: tf-outputs.json\n",
+            "      env:\n",
+            "        CHECKPOINT_DISABLE: \"1\"\n",
+            "      vars:\n",
+            "        api_token: \"{secret:DUMMY_STR}\"\n",
+            "        raw_braces: \"{secret:DUMMY_RAW_BRACES}\"\n",
+            "        credentials: \"{secret:DUMMY_MAP}\"\n",
+            "        items: \"{secret:DUMMY_LIST}\"\n",
+            "        endpoint: \"{secret:DUMMY_OBJ}\"\n",
+        ),
+    )
+    .unwrap();
+
+    let secrets = [
+        "str'with$meta and spaces",
+        "{literal-string-not-map}",
+        "dummy-map-token",
+        "alpha-secret",
+        "beta-secret",
+        "db.internal.test",
+    ];
+
+    for args in [vec!["plan"], vec!["plan", "--json"]] {
+        let out = fixture.run(&args);
+        let body = text(&out);
+        assert!(out.status.success(), "{args:?}:\n{body}");
+        for secret in secrets {
+            assert!(
+                !body.contains(secret),
+                "secret '{secret}' leaked into {args:?}:\n{body}"
+            );
+        }
+    }
+
+    let deploy_out = deploy(&fixture);
+    let deploy_body = text(&deploy_out);
+    assert!(deploy_out.status.success(), "{deploy_body}");
+    for secret in secrets {
+        assert!(
+            !deploy_body.contains(secret),
+            "secret '{secret}' leaked into `deliver deploy`:\n{deploy_body}"
+        );
+    }
+
+    let outputs_raw =
+        fs::read_to_string(fixture.dir.join("tf-outputs.json")).expect("tf-outputs.json exported");
+    let outputs: serde_json::Value =
+        serde_json::from_str(&outputs_raw).expect("valid tf-outputs.json");
+    assert_eq!(outputs["api_token"]["value"], "str'with$meta and spaces");
+    assert_eq!(outputs["raw_braces"]["value"], "{literal-string-not-map}");
+    assert_eq!(
+        outputs["credentials"]["value"],
+        serde_json::json!({"token": "dummy-map-token"})
+    );
+    assert_eq!(
+        outputs["items"]["value"],
+        serde_json::json!(["alpha-secret", "beta-secret"])
+    );
+    assert_eq!(
+        outputs["endpoint"]["value"],
+        serde_json::json!({"host": "db.internal.test", "port": 5432})
     );
 }
