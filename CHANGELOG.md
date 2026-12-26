@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.0 — 2026-12-26
+
+### Added
+
+- Add shared S3-compatible object-storage publishing (`s3:`) for `files`, `hugo`, and `macos-app` (`publish.s3`), supporting AWS S3, Cloudflare R2, DigitalOcean Spaces, and MinIO with `{secret:NAME}` credential redaction, custom endpoint checksum compatibility, cache headers, optional `macos-app` `archive_prefix` uploads with `head-object` verification, schema validation, and docs (#107).
+
 ## 0.5.0 — 2026-12-26
 
 ### Added
