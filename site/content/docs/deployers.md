@@ -126,6 +126,8 @@ By default `allow_destroy` is `false`. After `plan`, Delivery Boy inspects `show
 
 When `outputs_file` is set (repo-relative or under `{work}`), a successful apply writes `output -json` to that path with mode `0600`. Output values are not printed.
 
+`deliver preflight` (and the preflight phase of every deploy) checks each enabled `terraform` service before release steps run: `dir` exists and holds a `.tf` or `.tf.json` file; every `var_files` entry and every file-path `backend_config` entry is a file under `dir`; every `{secret:NAME}` in `env` resolves; the binary is on `PATH` and answers `<binary> version` within 10 seconds; and the configuration validates. Validation runs `<binary> init -backend=false -input=false` (skipped when `dir/.terraform` already exists) and then `<binary> validate -no-color`, each limited to 120 seconds, with no remote state access and no backend credentials. `init -backend=false` still installs providers and writes `.terraform` and the lock file under `dir`, so a first run needs the provider registry. Set `preflight_init: true` to run a full `init -input=false` (backend included, using `env` and `backend_config`) instead, which needs the backend credentials.
+
 ## `commands`
 
 Run explicit local and SSH steps when a built-in deployer does not cover a small project-specific need.

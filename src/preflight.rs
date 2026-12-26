@@ -379,6 +379,377 @@ fn docker_daemon_reachable() -> Result<(), String> {
     probe_docker_daemon(cmd, DOCKER_INFO_TIMEOUT)
 }
 
+/// How long `<binary> version` may take.
+const TERRAFORM_VERSION_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long each of `init` and `validate` may take during preflight.
+const TERRAFORM_PROBE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Cap on stdout and on stderr kept from a probe.
+const PROBE_MAX_OUTPUT_BYTES: usize = 64 * 1024;
+/// How long to keep reading a probe's pipes after it exits, in case a helper
+/// it started still holds them open.
+const PROBE_DRAIN_GRACE: Duration = Duration::from_millis(500);
+
+/// The result of a bounded probe: what the command printed (stdout, then
+/// stderr, each capped), or why it could not be run to completion.
+enum Probe {
+    Exited { success: bool, output: String },
+    TimedOut,
+    Spawn(String),
+}
+
+fn drain_pipe<R: Read + Send + 'static>(mut pipe: R, tx: mpsc::Sender<Vec<u8>>) {
+    std::thread::spawn(move || {
+        let mut sent = 0usize;
+        let mut chunk = [0u8; 4096];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if sent < PROBE_MAX_OUTPUT_BYTES {
+                        let take = n.min(PROBE_MAX_OUTPUT_BYTES - sent);
+                        if tx.send(chunk[..take].to_vec()).is_err() {
+                            break;
+                        }
+                        sent += take;
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn collect(rx: &mpsc::Receiver<Vec<u8>>, deadline: Instant) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    loop {
+        match rx.try_recv() {
+            Ok(chunk) => {
+                bytes.extend_from_slice(&chunk);
+                continue;
+            }
+            Err(TryRecvError::Disconnected) => break,
+            Err(TryRecvError::Empty) => {}
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match rx.recv_timeout(remaining) {
+            Ok(chunk) => bytes.extend_from_slice(&chunk),
+            Err(_) => break,
+        }
+    }
+    bytes
+}
+
+/// Run `cmd` with no stdin and at most `timeout` of wall clock. Both pipes are
+/// drained on background threads (capped), so neither a chatty command nor a
+/// helper that keeps a pipe open can stall the caller.
+fn run_probe(mut cmd: Command, timeout: Duration) -> Probe {
+    let mut child = match cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => return Probe::Spawn(e.to_string()),
+    };
+    let (out_tx, out_rx) = mpsc::channel();
+    let (err_tx, err_rx) = mpsc::channel();
+    if let Some(pipe) = child.stdout.take() {
+        drain_pipe(pipe, out_tx);
+    }
+    if let Some(pipe) = child.stderr.take() {
+        drain_pipe(pipe, err_tx);
+    }
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Probe::TimedOut;
+                };
+                std::thread::sleep(remaining.min(Duration::from_millis(20)));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Probe::Spawn(format!("could not wait on the command: {e}"));
+            }
+        }
+    };
+    let grace = Instant::now() + PROBE_DRAIN_GRACE.min(timeout);
+    let mut bytes = collect(&out_rx, grace);
+    bytes.extend(collect(&err_rx, grace));
+    Probe::Exited {
+        success: status.success(),
+        output: String::from_utf8_lossy(&bytes).into_owned(),
+    }
+}
+
+/// The first few non-empty lines of a probe's output, scrubbed of secrets and
+/// joined onto one line.
+fn probe_detail(output: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = output
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(max_lines)
+        .collect();
+    let joined = crate::secrets::redact::scrub(&lines.join(" / "));
+    if joined.chars().count() > 600 {
+        let cut: String = joined.chars().take(600).collect();
+        format!("{cut}…")
+    } else {
+        joined
+    }
+}
+
+fn budget(timeout: Duration) -> String {
+    format!("{}s", timeout.as_secs())
+}
+
+/// Does the Terraform root hold at least one `.tf` or `.tf.json` file?
+fn has_terraform_files(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries.flatten().any(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                e.path().is_file() && (name.ends_with(".tf") || name.ends_with(".tf.json"))
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// `{secret:NAME}` references in an env value.
+fn secret_refs(value: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut rest = value;
+    while let Some(start) = rest.find("{secret:") {
+        let after = &rest[start + "{secret:".len()..];
+        let Some(end) = after.find('}') else {
+            break;
+        };
+        names.push(after[..end].to_string());
+        rest = &after[end + 1..];
+    }
+    names
+}
+
+/// Local checks for every enabled `terraform` service, run before any release
+/// starts: the Terraform root and the files it reads exist, the env's secrets
+/// resolve, the binary answers, and the configuration validates. Nothing here
+/// touches remote state: `init` runs with `-backend=false` unless the service
+/// sets `preflight_init: true`.
+fn terraform_checks(
+    config: &Config,
+    repo_root: &Path,
+    missing_tools: &BTreeSet<String>,
+    problems: &mut Vec<String>,
+    checked: &mut Vec<String>,
+) {
+    let mut resolver = None;
+    for (name, service) in &config.services {
+        if !service.enabled || service.deployer != "terraform" {
+            continue;
+        }
+        // A config that does not parse is reported by the plan compiler.
+        let Ok(parsed) = crate::deployers::terraform::parse_config(&service.config) else {
+            continue;
+        };
+        let (_, files) = crate::deployers::terraform::terraform_inputs(&service.config);
+        let mut inputs_ok = true;
+
+        let dir = repo_root.join(&parsed.dir);
+        if !dir.exists() {
+            problems.push(format!("{MISSING_FILE}{}", parsed.dir));
+            inputs_ok = false;
+        } else if !dir.is_dir() {
+            problems.push(format!(
+                "{name}: terraform dir {} is not a directory",
+                parsed.dir
+            ));
+            inputs_ok = false;
+        } else if !has_terraform_files(&dir) {
+            problems.push(format!(
+                "{name}: terraform dir {} has no .tf or .tf.json files",
+                parsed.dir
+            ));
+            inputs_ok = false;
+        }
+        for rel in files {
+            if !dir.join(&rel).is_file() {
+                let path = Path::new(&parsed.dir).join(&rel);
+                problems.push(format!("{MISSING_FILE}{}", path.display()));
+                inputs_ok = false;
+            }
+        }
+
+        // Secrets the env refers to must resolve, or the run dies at its
+        // first step with the plan.
+        let mut env_ok = true;
+        for (key, raw) in &parsed.env {
+            for secret in secret_refs(raw) {
+                let resolver = match &resolver {
+                    Some(r) => r,
+                    None => match crate::secrets::resolver(config, repo_root) {
+                        Ok(r) => resolver.insert(r),
+                        Err(e) => {
+                            problems.push(format!("{name}: cannot read secrets config: {e:#}"));
+                            env_ok = false;
+                            continue;
+                        }
+                    },
+                };
+                let optional = resolver.definition(&secret).is_some_and(|d| !d.required);
+                if resolver.get(&secret).is_none() && !optional {
+                    problems.push(format!(
+                        "{name}: env {key} needs secret '{secret}', which no provider has ({})",
+                        resolver.describe()
+                    ));
+                    env_ok = false;
+                }
+            }
+        }
+
+        let binary = &parsed.binary;
+        // `tools_needed` already reported a binary the plan runs and `have`
+        // could not find; do not say it twice.
+        let on_path = !missing_tools.contains(binary) && have(binary);
+        if !on_path {
+            if !missing_tools.contains(binary) {
+                problems.push(format!(
+                    "{name}: required tool not installed locally: {binary}"
+                ));
+            }
+            continue;
+        }
+        let mut version = Command::new(binary);
+        version.arg("version");
+        match run_probe(version, TERRAFORM_VERSION_TIMEOUT) {
+            Probe::Exited { success: true, .. } => {
+                checked.push(format!("{name}: `{binary} version` answers"));
+            }
+            Probe::Exited {
+                success: false,
+                output,
+            } => {
+                let detail = probe_detail(&output, 1);
+                problems.push(format!(
+                    "{name}: `{binary} version` failed{}",
+                    if detail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {detail}")
+                    }
+                ));
+                continue;
+            }
+            Probe::TimedOut => {
+                problems.push(format!(
+                    "{name}: `{binary} version` did not answer within {}",
+                    budget(TERRAFORM_VERSION_TIMEOUT)
+                ));
+                continue;
+            }
+            Probe::Spawn(e) => {
+                problems.push(format!("{name}: cannot run `{binary} version`: {e}"));
+                continue;
+            }
+        }
+        // Validation needs the root to be readable and the env to be known.
+        if !inputs_ok || !env_ok {
+            continue;
+        }
+
+        let mut init_env: Vec<(String, String)> = Vec::new();
+        if parsed.preflight_init {
+            for (key, raw) in &parsed.env {
+                let mut value = raw.clone();
+                for secret in secret_refs(raw) {
+                    let found = resolver
+                        .as_ref()
+                        .and_then(|r| r.get(&secret))
+                        .map(|f| f.value)
+                        .unwrap_or_default();
+                    value = value.replace(&format!("{{secret:{secret}}}"), &found);
+                }
+                init_env.push((key.clone(), value));
+            }
+        }
+        let initialized = dir.join(".terraform").is_dir();
+        if !initialized || parsed.preflight_init {
+            let mut init = Command::new(binary);
+            init.current_dir(&dir).arg("init").arg("-input=false");
+            if !parsed.preflight_init {
+                init.arg("-backend=false");
+            } else {
+                for item in &parsed.backend_config {
+                    init.arg(format!("-backend-config={item}"));
+                }
+            }
+            init.args(["-no-color"]).envs(init_env.iter().cloned());
+            let shown = if parsed.preflight_init {
+                format!("{binary} init -input=false")
+            } else {
+                format!("{binary} init -backend=false -input=false")
+            };
+            match run_probe(init, TERRAFORM_PROBE_TIMEOUT) {
+                Probe::Exited { success: true, .. } => {}
+                Probe::Exited {
+                    success: false,
+                    output,
+                } => {
+                    problems.push(format!(
+                        "{name}: `{shown}` failed in {}: {}",
+                        parsed.dir,
+                        probe_detail(&output, 8)
+                    ));
+                    continue;
+                }
+                Probe::TimedOut => {
+                    problems.push(format!(
+                        "{name}: `{shown}` did not finish within {}",
+                        budget(TERRAFORM_PROBE_TIMEOUT)
+                    ));
+                    continue;
+                }
+                Probe::Spawn(e) => {
+                    problems.push(format!("{name}: cannot run `{shown}`: {e}"));
+                    continue;
+                }
+            }
+        }
+        let mut validate = Command::new(binary);
+        validate
+            .current_dir(&dir)
+            .args(["validate", "-no-color"])
+            .envs(init_env.iter().cloned());
+        match run_probe(validate, TERRAFORM_PROBE_TIMEOUT) {
+            Probe::Exited { success: true, .. } => {
+                checked.push(format!("{name}: `{binary} validate` passes"));
+            }
+            Probe::Exited {
+                success: false,
+                output,
+            } => problems.push(format!(
+                "{name}: `{binary} validate` rejects {}: {}",
+                parsed.dir,
+                probe_detail(&output, 8)
+            )),
+            Probe::TimedOut => problems.push(format!(
+                "{name}: `{binary} validate` did not finish within {}",
+                budget(TERRAFORM_PROBE_TIMEOUT)
+            )),
+            Probe::Spawn(e) => {
+                problems.push(format!("{name}: cannot run `{binary} validate`: {e}"))
+            }
+        }
+    }
+}
+
 /// `docker compose` is a plugin, so `docker` on the path proves nothing.
 fn have_compose() -> bool {
     Command::new("docker")
@@ -680,6 +1051,7 @@ pub fn run(
                 .join(", ")
         ));
     }
+    let missing_tools: Vec<String> = missing.iter().map(|t| t.to_string()).collect();
     for tool in missing {
         problems.push(format!("required tool not installed locally: {tool}"));
     }
@@ -694,6 +1066,16 @@ pub fn run(
             Err(problem) => problems.push(problem),
         }
     }
+
+    // 1c. terraform services: root, input files, secrets, binary, validate
+    let missing_names: BTreeSet<String> = missing_tools.into_iter().collect();
+    terraform_checks(
+        config,
+        repo_root,
+        &missing_names,
+        &mut problems,
+        &mut checked,
+    );
 
     // 2. input files
     let files = input_files(config, repo_root);
@@ -1246,5 +1628,78 @@ mod tests {
             soak: None,
         }];
         assert!(!tools_needed(&ssh_only_plan).contains("docker"));
+    }
+
+    #[cfg(unix)]
+    fn sh(script: &str) -> Command {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]);
+        cmd
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn run_probe_returns_output_and_status() {
+        match run_probe(sh("echo out; echo err >&2; exit 3"), Duration::from_secs(5)) {
+            Probe::Exited { success, output } => {
+                assert!(!success);
+                assert!(output.contains("out") && output.contains("err"), "{output}");
+            }
+            _ => panic!("expected exit"),
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn run_probe_times_out_a_hung_command() {
+        let started = Instant::now();
+        let probe = run_probe(sh("sleep 30"), Duration::from_millis(200));
+        assert!(matches!(probe, Probe::TimedOut));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn run_probe_is_not_held_by_a_helper_that_keeps_the_pipe_open() {
+        let started = Instant::now();
+        let probe = run_probe(sh("sleep 5 & echo done"), Duration::from_secs(10));
+        assert!(matches!(probe, Probe::Exited { success: true, .. }));
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn run_probe_caps_what_it_keeps() {
+        match run_probe(
+            sh("head -c 300000 /dev/zero | tr '\\0' x"),
+            Duration::from_secs(10),
+        ) {
+            Probe::Exited { output, .. } => assert!(output.len() <= PROBE_MAX_OUTPUT_BYTES),
+            _ => panic!("expected exit"),
+        }
+    }
+
+    #[test]
+    fn run_probe_reports_spawn_errors() {
+        let probe = run_probe(
+            Command::new("deliver-no-such-binary"),
+            Duration::from_secs(1),
+        );
+        assert!(matches!(probe, Probe::Spawn(_)));
+    }
+
+    #[test]
+    fn probe_detail_joins_trims_and_scrubs_a_few_lines() {
+        let out = "\n  Error: bad  \n\n  on main.tf\nthird\n";
+        assert_eq!(probe_detail(out, 2), "Error: bad / on main.tf");
+    }
+
+    #[test]
+    fn secret_refs_finds_every_reference() {
+        assert_eq!(
+            secret_refs("a-{secret:ONE}-{version}-{secret:TWO}"),
+            vec!["ONE".to_string(), "TWO".to_string()]
+        );
+        assert!(secret_refs("plain {secret:open").is_empty());
     }
 }
