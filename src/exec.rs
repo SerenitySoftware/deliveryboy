@@ -241,12 +241,18 @@ pub(crate) fn forward_scrubbed_lines(bytes: &[u8], to_stderr: bool) {
     }
 }
 
-fn run_local_with_mode(command: &str, cwd: Option<&String>, json_mode: bool) -> Result<bool> {
+fn run_local_with_mode(
+    command: &str,
+    cwd: Option<&String>,
+    env: &[(String, String)],
+    json_mode: bool,
+) -> Result<bool> {
     let mut cmd = Command::new("sh");
     cmd.arg("-c").arg(command);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
+    cmd.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     if json_mode {
         let out = cmd.output()?;
         forward_scrubbed_lines(&out.stdout, true);
@@ -264,7 +270,7 @@ fn run_ssh_with_mode(
     json_mode: bool,
 ) -> Result<bool> {
     if target.is_local() {
-        return run_local_with_mode(command, None, json_mode);
+        return run_local_with_mode(command, None, &[], json_mode);
     }
     let mut cmd = Command::new("ssh");
     cmd.args(ssh_args_for_run(target, non_interactive))
@@ -572,8 +578,8 @@ fn run_step(
         None
     };
     match &step.kind {
-        StepKind::Command { command, cwd } => {
-            run_local_with_mode(command, cwd.as_ref(), json_mode).map(Into::into)
+        StepKind::Command { command, cwd, env } => {
+            run_local_with_mode(command, cwd.as_ref(), env, json_mode).map(Into::into)
         }
         StepKind::Ssh { command } => {
             run_ssh_with_mode(target, host, command, non_interactive, json_mode).map(Into::into)

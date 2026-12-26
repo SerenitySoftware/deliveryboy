@@ -16,7 +16,7 @@
 //!     outputs_file: tf-outputs.json
 //! ```
 
-use super::{cfg_bool, cfg_str, PlanContext, PlannedStep};
+use super::{cfg_bool, cfg_str, PlanContext, PlannedStep, ReleaseState};
 use crate::remote::shell_quote;
 use crate::secrets::redact::scrub;
 use anyhow::{bail, Context, Result};
@@ -437,26 +437,56 @@ pub fn input_files(cfg: &Value) -> Vec<String> {
 
 struct ResolvedEnv {
     pairs: Vec<(String, String)>,
-    prefix: String,
     secret: bool,
 }
 
 fn resolve_env(parsed: &TerraformConfig, ctx: &PlanContext) -> Result<ResolvedEnv> {
     let mut pairs = Vec::with_capacity(parsed.env.len());
-    let mut prefix = String::new();
     let mut secret = false;
     for (name, raw) in &parsed.env {
         if raw.contains("{secret:") {
             secret = true;
         }
         let value = expand_value(raw, ctx)?;
-        prefix.push_str(&format!("export {name}={}; ", shell_quote(&value)));
         pairs.push((name.clone(), value));
     }
-    Ok(ResolvedEnv {
-        pairs,
-        prefix,
-        secret,
+    Ok(ResolvedEnv { pairs, secret })
+}
+
+fn record_deploy_step(ctx: &PlanContext) -> PlannedStep {
+    let root = ctx.target.dir.trim_end_matches('/');
+    let root = if root.is_empty() { "." } else { root };
+    let history_path = format!("{root}/.deliver/history.tsv");
+    let dir_q = shell_quote(&format!("{root}/.deliver"));
+    let history_q = shell_quote(&history_path);
+    let stamp = &ctx.version.id;
+    let release = ctx.version.release_display();
+    let sha = &ctx.version.git.sha;
+    let stamp_q = shell_quote(stamp);
+    let release_q = shell_quote(&release);
+    let sha_q = shell_quote(sha);
+    let app_q = shell_quote(&ctx.app);
+    let service_q = shell_quote(&ctx.service);
+    let sudo = ctx.sudo_prefix();
+
+    PlannedStep::command(
+        format!("record deploy {stamp} (release {release})"),
+        format!(
+            "set -e; {sudo}mkdir -p {dir_q}; \
+             N=1; if {sudo}test -f {history_q}; then \
+               N=$(( $({sudo}wc -l {history_q} | awk '{{print $1}}') + 1 )); fi; \
+             printf '%s\\t%s\\t%s\\t%s\\t%s\\tdeploy\\t%s\\t%s\\n' \"$N\" {stamp_q} {release_q} {sha_q} \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" {app_q} {service_q} \
+               | {sudo}tee -a {history_q} >/dev/null; \
+             echo \"deploy #$N · {stamp} · release {release}\""
+        ),
+    )
+    .with_release_state(ReleaseState {
+        history_path,
+        app: ctx.app.clone(),
+        live_path: None,
+        releases_dir: None,
+        previous_marker: None,
+        backups_dir: None,
     })
 }
 
@@ -493,7 +523,6 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
     let parent = plan_parent(&plan_file);
     let ResolvedEnv {
         pairs: env_pairs,
-        prefix: env,
         secret,
     } = resolve_env(&parsed, ctx)?;
 
@@ -511,7 +540,7 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
     };
     steps.push(mkdir_step);
 
-    let mut init = format!("{env}{} init -input=false", parsed.binary);
+    let mut init = format!("{} init -input=false", parsed.binary);
     for item in &parsed.backend_config {
         init.push_str(&format!(
             " {}",
@@ -523,13 +552,14 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
             format!("{} init ({})", parsed.binary, parsed.dir),
             init,
             parsed.dir.clone(),
-        ),
+        )
+        .with_env(env_pairs.clone()),
         secret,
     ));
 
     if let Some(workspace) = &parsed.workspace {
         let command = format!(
-            "{env}{} workspace select -or-create {}",
+            "{} workspace select -or-create {}",
             parsed.binary,
             shell_quote(workspace)
         );
@@ -538,13 +568,14 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
                 format!("{} workspace {workspace}", parsed.binary),
                 command,
                 parsed.dir.clone(),
-            ),
+            )
+            .with_env(env_pairs.clone()),
             secret,
         ));
     }
 
     let mut plan = format!(
-        "{env}{} plan -input=false -lock-timeout={} -out={}",
+        "{} plan -input=false -lock-timeout={} -out={}",
         parsed.binary,
         shell_quote(&parsed.lock_timeout),
         shell_quote(&plan_file)
@@ -552,12 +583,34 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
     for path in &parsed.var_files {
         plan.push_str(&format!(" {}", shell_quote(&format!("-var-file={path}"))));
     }
-    let mut plan_secret = secret;
+    let mut secret_vars = serde_json::Map::new();
+    let mut plain_vars = Vec::new();
     for (name, raw) in &parsed.vars {
-        if raw.contains("{secret:") {
-            plan_secret = true;
-        }
         let value = expand_value(raw, ctx)?;
+        if raw.contains("{secret:") {
+            secret_vars.insert(name.clone(), serde_json::Value::String(value));
+        } else {
+            plain_vars.push((name.as_str(), value));
+        }
+    }
+    let plan_secret = secret || !secret_vars.is_empty();
+    if !secret_vars.is_empty() {
+        let secret_vars_file =
+            format!("{}/{}-secret-vars.tfvars.json", ctx.work_dir(), ctx.service);
+        let content = serde_json::to_string_pretty(&serde_json::Value::Object(secret_vars))
+            .context("terraform: failed to serialize secret vars")?;
+        steps.push(PlannedStep::write_file(
+            format!("write secret vars ({})", parsed.dir),
+            secret_vars_file.clone(),
+            0o600,
+            content,
+        ));
+        plan.push_str(&format!(
+            " {}",
+            shell_quote(&format!("-var-file={secret_vars_file}"))
+        ));
+    }
+    for (name, value) in plain_vars {
         plan.push_str(&format!(
             " {}",
             shell_quote(&format!("-var={name}={value}"))
@@ -577,7 +630,8 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
             format!("{} plan ({})", parsed.binary, parsed.dir),
             plan,
             parsed.dir.clone(),
-        ),
+        )
+        .with_env(env_pairs.clone()),
         plan_secret,
     ));
 
@@ -595,7 +649,7 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
     }
 
     let mut apply = format!(
-        "{env}{} apply -input=false -auto-approve -lock-timeout={}",
+        "{} apply -input=false -auto-approve -lock-timeout={}",
         parsed.binary,
         shell_quote(&parsed.lock_timeout),
     );
@@ -608,20 +662,26 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
             format!("{} apply ({})", parsed.binary, parsed.dir),
             apply,
             parsed.dir.clone(),
-        ),
+        )
+        .with_env(env_pairs.clone()),
         secret,
     ));
 
     if let Some(template) = &parsed.outputs_file {
         let outputs_file = resolve_outputs_file(template, ctx)?;
-        steps.push(PlannedStep::terraform_outputs(
-            format!("{} outputs ({})", parsed.binary, outputs_file),
-            parsed.binary.clone(),
-            outputs_file,
-            parsed.dir.clone(),
-            env_pairs,
+        steps.push(mark_secret(
+            PlannedStep::terraform_outputs(
+                format!("{} outputs ({})", parsed.binary, outputs_file),
+                parsed.binary.clone(),
+                outputs_file,
+                parsed.dir.clone(),
+                env_pairs,
+            ),
+            secret,
         ));
     }
+
+    steps.push(record_deploy_step(ctx));
 
     Ok(steps)
 }
@@ -798,7 +858,7 @@ mod tests {
 
     fn command_of(step: &PlannedStep) -> (&str, Option<&str>) {
         match &step.kind {
-            StepKind::Command { command, cwd } => (command.as_str(), cwd.as_deref()),
+            StepKind::Command { command, cwd, .. } => (command.as_str(), cwd.as_deref()),
             other => panic!("expected command, got {other:?}"),
         }
     }
@@ -815,7 +875,7 @@ mod tests {
         let fixture = local_ctx();
         let cfg: Value = serde_yaml::from_str("dir: infra/terraform\n").unwrap();
         let steps = compile(&cfg, &fixture.ctx).unwrap();
-        assert_eq!(steps.len(), 5, "{steps:?}");
+        assert_eq!(steps.len(), 6, "{steps:?}");
 
         let (mkdir, _) = command_of(&steps[0]);
         assert!(mkdir.starts_with("mkdir -p "), "{mkdir}");
@@ -855,6 +915,18 @@ mod tests {
             "{apply}"
         );
         assert!(apply.contains("fixture-service-tfplan"), "{apply}");
+
+        let record = &steps[5];
+        assert!(record.label.contains("record deploy"), "{record:?}");
+        let state = record
+            .release_state
+            .as_ref()
+            .expect("record step attaches ReleaseState");
+        assert_eq!(state.history_path, "/fixture/.deliver/history.tsv");
+        assert_eq!(state.app, "fixture");
+        assert_eq!(state.live_path, None);
+        assert_eq!(state.releases_dir, None);
+        assert_eq!(state.previous_marker, None);
     }
 
     #[test]
@@ -877,7 +949,7 @@ mod tests {
         let fixture = local_ctx();
         let cfg: Value = serde_yaml::from_str("dir: infra\nworkspace: staging\n").unwrap();
         let steps = compile(&cfg, &fixture.ctx).unwrap();
-        assert_eq!(steps.len(), 6);
+        assert_eq!(steps.len(), 7);
         let (ws, cwd) = command_of(&steps[2]);
         assert_eq!(cwd, Some("infra"));
         assert!(
@@ -1019,11 +1091,11 @@ extra_args: [-compact-warnings, -no-color]
     }
 
     #[test]
-    fn secret_in_vars_marks_plan_step_secret_without_leaking_label() {
+    fn secret_in_vars_uses_write_file_and_keeps_secret_out_of_command_and_json() {
         let mut fixture = local_ctx();
         std::fs::write(
             fixture.ctx.repo_root.join(".env.test"),
-            "TF_API_TOKEN=super-secret-token-value\n",
+            "TF_API_TOKEN=super'secret-token-value\nTF_SHORT=ab12\n",
         )
         .unwrap();
         fixture.ctx.secrets = std::rc::Rc::new(crate::secrets::Resolver::new(
@@ -1037,13 +1109,50 @@ extra_args: [-compact-warnings, -no-color]
 dir: infra
 vars:
   api_token: "{secret:TF_API_TOKEN}"
+  short_pin: "{secret:TF_SHORT}"
+  app_version: "{version}"
 "#,
         )
         .unwrap();
         let steps = compile(&cfg, &fixture.ctx).unwrap();
         assert!(!steps[1].secret);
-        assert!(steps[2].secret);
-        assert!(!steps[2].label.contains("super-secret-token-value"));
+        let write_step = steps
+            .iter()
+            .find(|step| matches!(step.kind, StepKind::WriteFile { .. }))
+            .expect("secret vars write step");
+        assert!(write_step.secret);
+        assert!(!write_step.label.contains("super'secret-token-value"));
+        assert!(!write_step.detail().contains("super'secret-token-value"));
+        assert!(!write_step.detail().contains("ab12"));
+        match &write_step.kind {
+            StepKind::WriteFile {
+                path,
+                mode,
+                content,
+            } => {
+                assert_eq!(*mode, 0o600);
+                assert!(path.ends_with("fixture-service-secret-vars.tfvars.json"));
+                let parsed: serde_json::Value = serde_json::from_str(content).unwrap();
+                assert_eq!(parsed["api_token"], "super'secret-token-value");
+                assert_eq!(parsed["short_pin"], "ab12");
+            }
+            other => panic!("expected WriteFile, got {other:?}"),
+        }
+        let plan_step = steps
+            .iter()
+            .find(|step| step.label.contains("terraform plan"))
+            .expect("plan step");
+        assert!(plan_step.secret);
+        let (plan_cmd, _) = command_of(plan_step);
+        assert!(plan_cmd.contains("-var-file="), "{plan_cmd}");
+        assert!(plan_cmd.contains("app_version=1.0.0"), "{plan_cmd}");
+        assert!(!plan_cmd.contains("super'secret-token-value"), "{plan_cmd}");
+        assert!(!plan_cmd.contains("ab12"), "{plan_cmd}");
+
+        let json = serde_json::to_string_pretty(&steps).unwrap();
+        assert!(!json.contains("super'secret-token-value"), "{json}");
+        assert!(!json.contains("ab12"), "{json}");
+
         let apply = steps
             .iter()
             .find(|step| step.label.contains("apply"))
@@ -1071,12 +1180,17 @@ vars:
         let cfg: Value =
             serde_yaml::from_str("dir: infra\noutputs_file: tf-outputs.json\n").unwrap();
         let steps = compile(&cfg, &fixture.ctx).unwrap();
-        match &steps.last().unwrap().kind {
+        let outputs_step = steps
+            .iter()
+            .find(|step| matches!(step.kind, StepKind::TerraformOutputs { .. }))
+            .expect("outputs export step");
+        match &outputs_step.kind {
             StepKind::TerraformOutputs { outputs_file, .. } => {
                 assert!(outputs_file.ends_with("tf-outputs.json"), "{outputs_file}");
             }
             other => panic!("expected outputs export, got {other:?}"),
         }
+        assert!(steps.last().unwrap().release_state.is_some());
     }
 
     #[test]

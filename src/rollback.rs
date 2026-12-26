@@ -21,11 +21,40 @@
 //! compile time, for the same reason the read-back does it that way: the swap
 //! has to land exactly where the deploy wrote.
 
-use crate::config::Target;
+use crate::config::{Service, Target};
 use crate::readback::{Live, Status};
 use crate::remote::shell_quote;
 use crate::secrets::redact::scrub;
 use std::collections::BTreeMap;
+
+const TERRAFORM_ROLLBACK_REASON: &str =
+    "terraform infrastructure state cannot be rolled back automatically by swapping symlinks — \
+     revert the git commit and run `deliver deploy` forward, or recover Terraform state explicitly";
+
+/// Refuse automatic rollback for any selected `terraform` service.
+///
+/// Terraform mutates external infrastructure state that cannot be reversed by
+/// repointing a symlink. Detecting these services up front lets both plain
+/// `deliver rollback` and `deliver rollback --to` refuse cleanly before reading
+/// or modifying any target.
+pub fn terraform_refusals(
+    services: &BTreeMap<String, Service>,
+    selected: &[String],
+) -> Vec<Refusal> {
+    selected
+        .iter()
+        .filter(|name| {
+            services
+                .get(name.as_str())
+                .is_some_and(|svc| svc.deployer == "terraform")
+        })
+        .map(|name| Refusal {
+            service: name.clone(),
+            reason: TERRAFORM_ROLLBACK_REASON.to_string(),
+            exit_code: 2,
+        })
+        .collect()
+}
 
 /// What one selected service will do for a `--to <deploy-id>` run.
 #[derive(Debug, Clone, PartialEq)]
@@ -829,5 +858,28 @@ mod tests {
         assert_eq!(fields[5], "rollback");
         assert_eq!(fields[6], "demo-app");
         assert_eq!(fields[7], "stack");
+    }
+
+    #[test]
+    fn terraform_services_are_refused_with_actionable_guidance() {
+        let mut services = BTreeMap::new();
+        services.insert(
+            "infra".to_string(),
+            serde_yaml::from_str::<Service>("deployer: terraform\nconfig: {dir: infra}\n").unwrap(),
+        );
+        services.insert(
+            "web".to_string(),
+            serde_yaml::from_str::<Service>("deployer: files\nconfig: {src: dist}\n").unwrap(),
+        );
+
+        let refused = terraform_refusals(&services, &["infra".to_string(), "web".to_string()]);
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0].service, "infra");
+        assert_eq!(refused[0].exit_code, 2);
+        assert!(refused[0].reason.contains("deliver deploy"), "{refused:?}");
+        assert!(refused[0].reason.contains("revert"), "{refused:?}");
+
+        let web_only = terraform_refusals(&services, &["web".to_string()]);
+        assert!(web_only.is_empty(), "{web_only:?}");
     }
 }

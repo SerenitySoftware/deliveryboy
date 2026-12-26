@@ -1614,10 +1614,7 @@ fn cmd_plan(
     }
     let compiled = compile_announced(&config, only, &root, &root, &v)?;
     if json {
-        println!(
-            "{}",
-            secrets::redact::scrub(&serde_json::to_string_pretty(&compiled)?)
-        );
+        println!("{}", plan::render_json(&compiled)?);
     } else {
         ui::phase("Plan (nothing is executed)");
         println!("{}", plan::render(&compiled));
@@ -2487,7 +2484,7 @@ fn cmd_readback_with_summary(
         ui::phase("Nothing to read back");
         ui::note(
             "no service in this config records deploy state on the target — \
-             supported deployers are files/hugo, docker-compose and managed nginx-vhost.",
+             supported deployers are files/hugo, docker-compose, terraform and managed nginx-vhost.",
         );
         return Ok(0);
     }
@@ -2801,6 +2798,16 @@ fn cmd_rollback(explicit: ConfigArgs<'_>, only: &[String], how: RollbackRun) -> 
     let timer = ui::Timer::start();
     let (config, path) = load_announced(explicit)?;
     let root = repo_root(&path);
+    let selected = plan::selected(&config, only)?;
+    let tf_refusals = rollback::terraform_refusals(&config.services, &selected);
+    if !tf_refusals.is_empty() {
+        ui::phase("Failed");
+        for refusal in &tf_refusals {
+            ui::fail(format!("{}: {}", refusal.service, refusal.reason));
+        }
+        ui::note("nothing was changed on the target.");
+        return Ok(tf_refusals.iter().map(|r| r.exit_code).max().unwrap_or(2));
+    }
     // Quietly, as `--to` does: a rollback restores what is already on the
     // target, so announcing a "deploy version" from this checkout would name
     // something nothing is going to deploy.
@@ -2933,6 +2940,16 @@ fn cmd_rollback_to(
     }
     let (config, path) = load_announced(explicit)?;
     let root = repo_root(&path);
+    let selected = plan::selected(&config, only)?;
+    let tf_refusals = rollback::terraform_refusals(&config.services, &selected);
+    if !tf_refusals.is_empty() {
+        ui::phase("Failed");
+        for refusal in &tf_refusals {
+            ui::fail(format!("{}: {}", refusal.service, refusal.reason));
+        }
+        ui::note("nothing was changed on the target.");
+        return Ok(tf_refusals.iter().map(|r| r.exit_code).max().unwrap_or(2));
+    }
     // Quietly, as the read-back does: the release being restored is already on
     // the target, so announcing a "deploy version" resolved from this checkout
     // would name something this command has no intention of shipping.
