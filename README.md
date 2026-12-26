@@ -235,6 +235,7 @@ acceptance remain open.
 - Docker Compose applications
 - nginx virtual hosts and TLS setup
 - signed and notarized macOS applications
+- Terraform or OpenTofu on a local target
 - explicit local and SSH commands
 
 `deliver init` scaffolds a config for every one of these it finds, reading the

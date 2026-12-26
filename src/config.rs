@@ -1478,6 +1478,7 @@ services:
                 "macos-app without appcast.url",
                 "{deployer: macos-app, config: {appcast: {}}}",
             ),
+            ("terraform without dir", "{deployer: terraform, config: {}}"),
             (
                 "a raw step that is neither",
                 "{deployer: commands, config: {steps: [{run: ls}]}}",
