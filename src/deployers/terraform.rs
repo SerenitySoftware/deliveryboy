@@ -667,6 +667,9 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
         secret,
     ));
 
+    // Apply has changed infrastructure even if exporting outputs later fails.
+    steps.push(record_deploy_step(ctx));
+
     if let Some(template) = &parsed.outputs_file {
         let outputs_file = resolve_outputs_file(template, ctx)?;
         steps.push(mark_secret(
@@ -680,8 +683,6 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
             secret,
         ));
     }
-
-    steps.push(record_deploy_step(ctx));
 
     Ok(steps)
 }
@@ -1190,7 +1191,15 @@ vars:
             }
             other => panic!("expected outputs export, got {other:?}"),
         }
-        assert!(steps.last().unwrap().release_state.is_some());
+        let record_index = steps
+            .iter()
+            .position(|step| step.release_state.is_some())
+            .expect("record deploy step");
+        let outputs_index = steps
+            .iter()
+            .position(|step| matches!(step.kind, StepKind::TerraformOutputs { .. }))
+            .unwrap();
+        assert!(record_index < outputs_index);
     }
 
     #[test]

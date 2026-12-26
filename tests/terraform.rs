@@ -676,3 +676,27 @@ fn rollback_and_rollback_to_refuse_terraform_with_actionable_message() {
         );
     }
 }
+
+#[test]
+fn successful_apply_is_recorded_when_outputs_cannot_be_written() {
+    let fixture = Fixture::new("review-output-failure");
+    fixture.shim("clean");
+    fixture.config("      outputs_file: blocked/outputs.json\n");
+    fs::write(fixture.dir.join("blocked"), "not a directory").unwrap();
+    let out = deploy(&fixture);
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(fixture.log().lines().any(|l| l.starts_with("apply ")));
+    assert!(
+        fixture.dir.join(".deliver/history.tsv").is_file(),
+        "successful apply was not recorded after output export failed:\n{}",
+        text(&out)
+    );
+    let status = fixture.run(&["status", "--json"]);
+    assert!(status.status.success(), "{}", text(&status));
+    let parsed: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(parsed[0]["history"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        parsed[0]["history"][0]["sha"],
+        "1234567890abcdef1234567890abcdef12345678"
+    );
+}
