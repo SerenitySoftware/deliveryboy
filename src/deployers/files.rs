@@ -20,16 +20,25 @@
 //! With `unpack: false` it's a plain copy of a single file; no releases needed.
 
 use super::{cfg_bool, cfg_str, PlanContext, PlannedStep, ReleaseState};
+use crate::object_store::{self, S3Config, UploadItem};
 use crate::remote::shell_quote;
 use anyhow::{Context, Result};
 use serde_yaml::Value;
 
 pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
     let mut src = cfg_str(cfg, "src").context("files: 'src' is required")?;
+    let s3 = cfg
+        .get("s3")
+        .map(|v| S3Config::parse(v, ctx, None, "files"))
+        .transpose()?;
     let root = ctx.target.dir.trim_end_matches('/').to_string();
     let sudo = ctx.sudo_prefix();
     let mut unpack = cfg_bool(cfg, "unpack", false);
     let mut steps: Vec<PlannedStep> = Vec::new();
+
+    if s3.is_some() {
+        steps.push(object_store::aws_cli_guard("files"));
+    }
 
     // --- build ---------------------------------------------------------------
     // An SPA that has to be compiled before it can be shipped. Build-time
@@ -81,6 +90,27 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
     let built_later = cfg.get("build").is_some()
         && !ctx.repo_root.join(&src).exists()
         && !(src.ends_with(".tar.gz") || src.ends_with(".tgz"));
+    if let Some(ref s3_cfg) = s3 {
+        if ctx.repo_root.join(&src).is_dir() || built_later {
+            steps.push(object_store::sync_dir_step(s3_cfg, &src));
+        } else {
+            let name = src.rsplit('/').next().unwrap_or(&src).to_string();
+            let item = UploadItem {
+                local_path: src.clone(),
+                dest_name: name.clone(),
+                cache_control: s3_cfg.cache_control.clone(),
+                attachment: object_store::is_attachment(&name),
+            };
+            steps.push(object_store::upload_files_step(
+                s3_cfg,
+                format!("upload {name} → {}", s3_cfg.dest_uri(&s3_cfg.prefix)),
+                &s3_cfg.prefix,
+                &[item],
+            ));
+        }
+        return Ok(steps);
+    }
+
     if ctx.repo_root.join(&src).is_dir() || built_later {
         let label = cfg_str(cfg, "remote_subdir")
             .filter(|s| s != "." && !s.is_empty())

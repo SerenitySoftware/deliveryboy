@@ -2684,6 +2684,309 @@ fn macos_app_snapshots_the_live_appcast_and_its_undo_restores_it() {
     );
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_app_publishes_to_s3_with_redacted_secrets_and_appcast_last() {
+    let dir = tmpdir("macos-s3");
+    std::fs::create_dir_all(dir.join("notes")).unwrap();
+    std::fs::write(dir.join("notes/1.0.0.html"), "<p>notes</p>").unwrap();
+    std::fs::write(
+        dir.join(".env.deploy"),
+        "R2_ACCESS_KEY_ID=r2-access-key-test\nR2_SECRET_ACCESS_KEY=r2-super-secret-value\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(".deliver.yml"),
+        r#"
+version: 1
+app: demo
+defaults: {target: production}
+targets:
+  production: {host: box.example.md, user: root, dir: /var/universal/demo}
+secrets:
+  providers:
+    - file: .env.deploy
+  define:
+    R2_ACCESS_KEY_ID: {}
+    R2_SECRET_ACCESS_KEY: {}
+services:
+  macos:
+    deployer: macos-app
+    config:
+      lane: release
+      dmg: build/Demo-{version}.dmg
+      appcast:
+        url: https://downloads.example.md/mac/appcast.xml
+        download_url_prefix: https://downloads.example.md/mac/
+        notes: notes/{version}.html
+        ed_key_keychain: demo-sparkle-private
+      publish:
+        s3:
+          bucket: demo-bucket
+          prefix: downloads/mac
+          endpoint: https://example.r2.cloudflarestorage.com
+          access_key_id: "{secret:R2_ACCESS_KEY_ID}"
+          secret_access_key: "{secret:R2_SECRET_ACCESS_KEY}"
+          archive_prefix: symbols/mac
+        aliases:
+          - Demo.dmg
+        archive:
+          - build/Demo-{version}.dSYM.tar.gz
+"#,
+    )
+    .unwrap();
+    git_init_tagged(&dir, "1.0.0");
+
+    let out = run_in(&dir, &["plan", "--json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let raw = String::from_utf8_lossy(&out.stdout);
+    // Secret values must never leak into serialized plan output.
+    assert!(!raw.contains("r2-access-key-test"), "{raw}");
+    assert!(!raw.contains("r2-super-secret-value"), "{raw}");
+
+    let plan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let steps = plan[0]["steps"].as_array().unwrap();
+    let find_step = |needle: &str| {
+        steps
+            .iter()
+            .find(|s| s["label"].as_str().unwrap_or("").contains(needle))
+            .unwrap_or_else(|| panic!("missing step containing {needle:?}: {raw}"))
+    };
+
+    // aws CLI guard runs before the build.
+    let guard_at = steps
+        .iter()
+        .position(|s| s["label"].as_str().unwrap_or("").contains("aws CLI"))
+        .expect("missing aws CLI guard");
+    let build_at = steps
+        .iter()
+        .position(|s| s["label"].as_str().unwrap_or("").contains("fastlane"))
+        .expect("missing build");
+    assert!(guard_at < build_at);
+
+    // No SSH publish steps were emitted.
+    assert!(
+        !steps
+            .iter()
+            .any(|s| s["label"].as_str().unwrap_or("").starts_with("fix perms")),
+        "{raw}"
+    );
+
+    let pub_step = find_step("s3://demo-bucket/downloads/mac");
+    assert_eq!(pub_step["secret"], serde_json::json!(true));
+    assert_eq!(pub_step["upload_lock"], serde_json::json!(true));
+    let cmd = pub_step["kind"]["Command"]["command"].as_str().unwrap();
+    assert!(
+        cmd.contains("--endpoint-url 'https://example.r2.cloudflarestorage.com'"),
+        "{cmd}"
+    );
+    assert!(cmd.contains("--region 'auto'"), "{cmd}");
+    assert!(
+        cmd.contains("--content-disposition 'attachment; filename=\"Demo-1.0.0.dmg\"'"),
+        "{cmd}"
+    );
+    // Artifacts upload before appcast.xml so a mid-upload failure leaves the feed untouched.
+    let dmg_pos = cmd
+        .find("s3://demo-bucket/downloads/mac/Demo-1.0.0.dmg")
+        .unwrap();
+    let alias_pos = cmd.find("s3://demo-bucket/downloads/mac/Demo.dmg").unwrap();
+    let appcast_pos = cmd
+        .find("s3://demo-bucket/downloads/mac/appcast.xml")
+        .unwrap();
+    assert!(dmg_pos < appcast_pos && alias_pos < appcast_pos, "{cmd}");
+
+    // Private archive uploads to symbols/mac and verifies with head-object.
+    let arch_step = find_step("s3://demo-bucket/symbols/mac");
+    assert_eq!(arch_step["secret"], serde_json::json!(true));
+    let verify_arch = find_step("verify private archive Demo-1.0.0.dSYM.tar.gz");
+    let head_cmd = verify_arch["kind"]["Command"]["command"].as_str().unwrap();
+    assert!(
+        head_cmd.contains("aws s3api head-object --bucket 'demo-bucket' --key 'symbols/mac/Demo-1.0.0.dSYM.tar.gz'"),
+        "{head_cmd}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_app_rejects_s3_publish_without_bucket() {
+    let dir = macos_repo("macos-s3-nobucket");
+    let cfg = dir.join(".deliver.yml");
+    let body = std::fs::read_to_string(&cfg).unwrap().replace(
+        "        remote_subdir: downloads/mac\n",
+        "        s3:\n          prefix: downloads/mac\n",
+    );
+    std::fs::write(&cfg, body).unwrap();
+    let out = run_in(&dir, &["plan"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("s3.bucket is required"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn files_and_hugo_deployers_publish_to_shared_s3_store() {
+    let dir = tmpdir("files-hugo-s3");
+    std::fs::create_dir_all(dir.join("site")).unwrap();
+    std::fs::write(dir.join("bundle.dmg"), "dmg").unwrap();
+    std::fs::write(
+        dir.join(".env.deploy"),
+        "R2_KEY=key-123\nR2_SECRET=secret-xyz-never-print\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(".deliver.yml"),
+        r#"
+version: 1
+app: demo
+defaults: {target: production}
+targets:
+  production: {host: box.example.md, user: root, dir: /var/universal/demo}
+secrets:
+  providers:
+    - file: .env.deploy
+  define:
+    R2_KEY: {}
+    R2_SECRET: {}
+services:
+  web:
+    deployer: hugo
+    config:
+      source: site
+      s3:
+        bucket: demo-assets
+        prefix: web
+        endpoint: https://example.r2.cloudflarestorage.com
+        access_key_id: "{secret:R2_KEY}"
+        secret_access_key: "{secret:R2_SECRET}"
+        delete: true
+  panel:
+    deployer: files
+    config:
+      build: npm run build
+      build_dir: apps/panel
+      src: apps/panel/dist
+      s3:
+        bucket: demo-assets
+        prefix: panel
+        endpoint: https://example.r2.cloudflarestorage.com
+        access_key_id: "{secret:R2_KEY}"
+        secret_access_key: "{secret:R2_SECRET}"
+        cache_control: "public, max-age=300"
+  installer:
+    deployer: files
+    config:
+      src: bundle.dmg
+      s3:
+        bucket: demo-assets
+        prefix: downloads/linux
+        endpoint: https://example.r2.cloudflarestorage.com
+        access_key_id: "{secret:R2_KEY}"
+        secret_access_key: "{secret:R2_SECRET}"
+"#,
+    )
+    .unwrap();
+    git_init_tagged(&dir, "1.0.0");
+
+    let val = run_in(&dir, &["validate"]);
+    assert!(
+        val.status.success(),
+        "{}",
+        String::from_utf8_lossy(&val.stderr)
+    );
+
+    let out = run_in(&dir, &["plan", "--json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let raw = String::from_utf8_lossy(&out.stdout);
+    assert!(!raw.contains("key-123"), "{raw}");
+    assert!(!raw.contains("secret-xyz-never-print"), "{raw}");
+
+    let plans: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let by_service = |name: &str| {
+        plans
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["service"] == name)
+            .unwrap()["steps"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+
+    // Hugo syncs site/public directly to s3://demo-assets/web with --delete, no tarball or SSH.
+    let web_steps = by_service("web");
+    assert!(!web_steps.iter().any(|s| s["kind"]["Ssh"].is_object()));
+    let web_sync = web_steps
+        .iter()
+        .find(|s| {
+            s["label"]
+                .as_str()
+                .unwrap_or("")
+                .contains("s3://demo-assets/web")
+        })
+        .unwrap();
+    let web_cmd = web_sync["kind"]["Command"]["command"].as_str().unwrap();
+    assert!(
+        web_cmd.contains("aws s3 sync 'site/public' 's3://demo-assets/web'"),
+        "{web_cmd}"
+    );
+    assert!(web_cmd.contains("--delete"), "{web_cmd}");
+    assert_eq!(web_sync["secret"], serde_json::json!(true));
+
+    // Files (SPA build dir) runs build then syncs dist directly to s3://demo-assets/panel.
+    let panel_steps = by_service("panel");
+    assert!(!panel_steps.iter().any(|s| s["kind"]["Ssh"].is_object()));
+    let panel_sync = panel_steps
+        .iter()
+        .find(|s| {
+            s["label"]
+                .as_str()
+                .unwrap_or("")
+                .contains("s3://demo-assets/panel")
+        })
+        .unwrap();
+    let panel_cmd = panel_sync["kind"]["Command"]["command"].as_str().unwrap();
+    assert!(
+        panel_cmd.contains("aws s3 sync 'apps/panel/dist' 's3://demo-assets/panel'"),
+        "{panel_cmd}"
+    );
+    assert!(
+        panel_cmd.contains("--cache-control 'public, max-age=300'"),
+        "{panel_cmd}"
+    );
+
+    // Files (single file) uploads with Content-Disposition: attachment.
+    let inst_steps = by_service("installer");
+    let inst_up = inst_steps
+        .iter()
+        .find(|s| {
+            s["label"]
+                .as_str()
+                .unwrap_or("")
+                .contains("s3://demo-assets/downloads/linux")
+        })
+        .unwrap();
+    let inst_cmd = inst_up["kind"]["Command"]["command"].as_str().unwrap();
+    assert!(
+        inst_cmd.contains("aws s3 cp 'bundle.dmg' 's3://demo-assets/downloads/linux/bundle.dmg'"),
+        "{inst_cmd}"
+    );
+    assert!(
+        inst_cmd.contains("--content-disposition 'attachment; filename=\"bundle.dmg\"'"),
+        "{inst_cmd}"
+    );
+}
+
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn macos_app_fails_fast_off_macos() {

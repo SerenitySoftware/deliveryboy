@@ -2,20 +2,35 @@
 //! Builds a Hugo site, then packages its output for the file deployer.
 
 use super::{cfg_bool, cfg_str, files, PlanContext, PlannedStep};
+use crate::object_store::{self, S3Config};
 use anyhow::Result;
 use serde_yaml::{Mapping, Value};
 
 pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
     let source = cfg_str(cfg, "source").unwrap_or_else(|| ".".into());
-    // Intermediates live under .deliver/work so the repo stays clean and one
-    // gitignore line covers them.
-    let tarball = cfg_str(cfg, "tarball")
-        .unwrap_or_else(|| format!("{}/{}-web.tar.gz", ctx.work_dir(), ctx.app));
+    let s3 = cfg
+        .get("s3")
+        .map(|v| S3Config::parse(v, ctx, None, "hugo"))
+        .transpose()?;
     let build = if cfg_bool(cfg, "minify", true) {
         "hugo --minify"
     } else {
         "hugo"
     };
+
+    if let Some(ref s3_cfg) = s3 {
+        let public_dir = format!("{}/public", source.trim_end_matches('/'));
+        return Ok(vec![
+            object_store::aws_cli_guard("hugo"),
+            PlannedStep::command_in(format!("hugo build ({source})"), build, source),
+            object_store::sync_dir_step(s3_cfg, &public_dir),
+        ]);
+    }
+
+    // Intermediates live under .deliver/work so the repo stays clean and one
+    // gitignore line covers them.
+    let tarball = cfg_str(cfg, "tarball")
+        .unwrap_or_else(|| format!("{}/{}-web.tar.gz", ctx.work_dir(), ctx.app));
 
     let mut steps = vec![PlannedStep::command_in(
         format!("hugo build ({source})"),

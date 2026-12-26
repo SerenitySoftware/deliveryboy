@@ -355,6 +355,22 @@
         "steps": { "type": "array", "minItems": 1, "items": { "$ref": "#/definitions/rawStep" } }
       }
     },
+    "s3Config": {
+      "description": "S3-compatible object-storage publish target (AWS S3, Cloudflare R2, Spaces, MinIO).",
+      "type": "object",
+      "required": ["bucket"],
+      "properties": {
+        "bucket": { "description": "Target bucket name.", "type": "string" },
+        "prefix": { "description": "Optional key prefix inside the bucket (e.g. `downloads/mac`).", "type": "string" },
+        "endpoint": { "description": "Custom S3 endpoint URL (for Cloudflare R2, Spaces, MinIO).", "type": "string" },
+        "region": { "description": "Region name (defaults to `auto` when `endpoint` is set).", "type": "string" },
+        "access_key_id": { "description": "Access key ID (supports `{secret:NAME}`).", "type": "string" },
+        "secret_access_key": { "description": "Secret access key (supports `{secret:NAME}`).", "type": "string" },
+        "cache_control": { "description": "Explicit Cache-Control header applied to uploaded objects.", "type": "string" },
+        "delete": { "description": "Remove destination objects absent from the synced directory (default false).", "type": "boolean" },
+        "archive_prefix": { "description": "Optional private key prefix for operator-only archives (such as dSYMs).", "type": "string" }
+      }
+    },
     "filesConfig": {
       "type": "object",
       "required": ["src"],
@@ -369,7 +385,8 @@
         "keep_releases": { "description": "Releases retained for rollback (default 5).", "type": "integer", "minimum": 0 },
         "dir_mode": { "description": "Default 755.", "type": "string" },
         "file_mode": { "description": "Default 644.", "type": "string" },
-        "owner": { "description": "user:group applied to the release.", "type": "string" }
+        "owner": { "description": "user:group applied to the release.", "type": "string" },
+        "s3": { "$ref": "#/definitions/s3Config" }
       }
     },
     "hugoConfig": {
@@ -382,7 +399,8 @@
         "owner": { "description": "Default www-data:www-data.", "type": "string" },
         "releases_dir": { "type": "string" },
         "dir_mode": { "type": "string" },
-        "file_mode": { "type": "string" }
+        "file_mode": { "type": "string" },
+        "s3": { "$ref": "#/definitions/s3Config" }
       }
     },
     "dockerComposeConfig": {
@@ -469,7 +487,13 @@
           "required": ["url"],
           "properties": { "url": { "type": "string" } }
         },
-        "publish": { "description": "Where the DMG and its extras land on the target.", "type": "object" }
+        "publish": {
+          "description": "Where the DMG and its extras land (target host or `s3:` object storage).",
+          "type": "object",
+          "properties": {
+            "s3": { "$ref": "#/definitions/s3Config" }
+          }
+        }
       }
     },
     "nginxVhostConfig": {

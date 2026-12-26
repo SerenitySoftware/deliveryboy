@@ -35,8 +35,24 @@
 //!       archive: [build/Demo-{version}.dSYM.tgz] # private on the target
 //!       archive_remote_subdir: .deliver/symbols
 //! ```
+//!
+//! Or publish directly to S3-compatible object storage (such as Cloudflare R2):
+//!
+//! ```yaml
+//!     publish:
+//!       s3:
+//!         bucket: demo
+//!         prefix: downloads/mac
+//!         endpoint: https://<account>.r2.cloudflarestorage.com
+//!         region: auto
+//!         access_key_id: "{secret:R2_ACCESS_KEY_ID}"
+//!         secret_access_key: "{secret:R2_SECRET_ACCESS_KEY}"
+//!         archive_prefix: symbols/mac              # optional private archive prefix
+//!       aliases: [Demo.dmg]
+//! ```
 
 use super::{cfg_bool, cfg_str, PlanContext, PlannedStep};
+use crate::object_store::{self, S3Config, UploadItem};
 use anyhow::{bail, Context, Result};
 use serde_yaml::Value;
 
@@ -165,6 +181,11 @@ Tag the commit (e.g. `git tag -a v0.4.1 -m v0.4.1`) or run `deliver deploy --ver
     let aliases = publish_aliases(cfg, ctx, &build, &dmg_name)?;
     let extras = publish_files(cfg, "extra", ctx, &build)?;
     let archives = publish_files(cfg, "archive", ctx, &build)?;
+    let s3_publish = cfg
+        .get("publish")
+        .and_then(|p| p.get("s3"))
+        .map(|v| S3Config::parse(v, ctx, Some(&build), "macos-app"))
+        .transpose()?;
 
     let mut steps = Vec::new();
 
@@ -226,6 +247,10 @@ Sparkle orders updates by this number, so clients would never see the update\" >
             1,
             0,
         ));
+    }
+
+    if s3_publish.is_some() {
+        steps.push(object_store::aws_cli_guard("macos-app"));
     }
 
     // --- build ---------------------------------------------------------------
@@ -309,145 +334,235 @@ Sparkle orders updates by this number, so clients would never see the update\" >
     ));
 
     // --- publish -------------------------------------------------------------
-    let remote_subdir = cfg
-        .get("publish")
-        .and_then(|p| p.get("remote_subdir"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("downloads/mac")
-        .to_string();
-    let dest = format!("{root}/{remote_subdir}");
-    let owner = cfg
-        .get("publish")
-        .and_then(|p| p.get("owner"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("www-data:www-data")
-        .to_string();
+    if let Some(ref s3) = s3_publish {
+        // Upload artifacts before appcast.xml so a mid-upload failure never
+        // mutates the live Sparkle feed.
+        let mut artifact_names = vec![dmg_name.clone()];
+        artifact_names.extend(aliases.iter().cloned());
+        if let Some(name) = &notes_name {
+            artifact_names.push(name.clone());
+        }
+        artifact_names.extend(extras.iter().map(|(_, name)| name.clone()));
 
-    steps.push(PlannedStep::ssh(
-        format!("ensure {dest}"),
-        format!(
-            "{sudo}install -d -m 755 -o {} -g {} {dest}",
-            owner.split(':').next().unwrap_or("root"),
-            owner.split(':').nth(1).unwrap_or("root")
-        ),
-    ));
-    // The feed is the one file every Sparkle client polls, and the publish below
-    // overwrites it. Keep the live one on the target, outside the download URL,
-    // so a failed verify — or a later `deliver rollback` — puts it back and stops
-    // clients updating into this build. With no feed before, the undo removes
-    // the new one. DMGs are not undone: they are additive, and a rollback cannot
-    // downgrade a client that already took the update.
-    let snapshot = format!("{root}/.deliver/macos-appcast/{remote_subdir}");
-    steps.push(
-        PlannedStep::ssh(
-            format!("snapshot live appcast → {snapshot}"),
-            format!(
-                "{sudo}install -d -m 750 {snapshot} && \
-                 if [ -f {dest}/appcast.xml ]; then \
-                   {sudo}cp -p {dest}/appcast.xml {snapshot}/appcast.prev.xml && {sudo}rm -f {snapshot}/appcast.none; \
-                 else {sudo}rm -f {snapshot}/appcast.prev.xml && {sudo}touch {snapshot}/appcast.none; fi"
+        let mut items = Vec::with_capacity(artifact_names.len() + 1);
+        for name in &artifact_names {
+            let is_alias = aliases.contains(name) || !name.contains(&version);
+            let default_cc = if is_alias {
+                "public, max-age=300, must-revalidate"
+            } else {
+                "public, max-age=31536000, immutable"
+            };
+            items.push(UploadItem {
+                local_path: format!("{stage}/{name}"),
+                dest_name: name.clone(),
+                cache_control: Some(
+                    s3.cache_control
+                        .clone()
+                        .unwrap_or_else(|| default_cc.to_string()),
+                ),
+                attachment: object_store::is_attachment(name),
+            });
+        }
+        items.push(UploadItem {
+            local_path: format!("{stage}/appcast.xml"),
+            dest_name: "appcast.xml".to_string(),
+            cache_control: Some(
+                s3.cache_control
+                    .clone()
+                    .unwrap_or_else(|| "public, max-age=60, must-revalidate".to_string()),
             ),
-        )
-        .with_rollback(format!(
-            "if [ -f {snapshot}/appcast.prev.xml ]; then \
-               {sudo}cp -p {snapshot}/appcast.prev.xml {dest}/.appcast.xml.rb && \
-               {sudo}mv -f {dest}/.appcast.xml.rb {dest}/appcast.xml; \
-             elif [ -f {snapshot}/appcast.none ]; then {sudo}rm -f {dest}/appcast.xml; \
-             else echo 'macos-app: no appcast snapshot under {snapshot} to restore' >&2; exit 1; fi"
-        )),
-    );
-    // Additive on purpose: previously published DMGs must stay downloadable, or
-    // older clients lose their update path.
-    let mut publish_names = vec![dmg_name.clone()];
-    publish_names.extend(aliases.iter().cloned());
-    if let Some(name) = &notes_name {
-        publish_names.push(name.clone());
-    }
-    publish_names.extend(extras.iter().map(|(_, name)| name.clone()));
-    publish_names.push("appcast.xml".to_string());
-    steps.push(PlannedStep::command(
-        format!(
-            "publish {} → {}",
-            publish_names.join(" + "),
-            ctx.dest_label()
-        ),
-        ctx.copy_many(
-            &publish_names
-                .iter()
-                .map(|n| format!("{stage}/{n}"))
-                .collect::<Vec<_>>(),
-            &dest,
-            false,
-        ),
-    ));
-    steps.push(PlannedStep::ssh(
-        format!("fix perms on {remote_subdir}"),
-        format!(
-            "{sudo}chown -R {owner} {dest} && \
-             {sudo}find {dest} -type d -exec chmod 755 {{}} + && \
-             {sudo}find {dest} -type f -exec chmod 644 {{}} +"
-        ),
-    ));
+            attachment: false,
+        });
 
-    // Debug symbols and similar operator-only files belong on the target but
-    // not under the public download URL.
-    if !archives.is_empty() {
-        let archive_subdir = cfg
-            .get("publish")
-            .and_then(|p| p.get("archive_remote_subdir"))
-            .and_then(|v| v.as_str())
-            .unwrap_or(".deliver/macos-archives");
-        let archive_dest = format!("{root}/{archive_subdir}");
-        let archive_owner = cfg
-            .get("publish")
-            .and_then(|p| p.get("archive_owner"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("root:root");
-        let archive_paths = archives
-            .iter()
-            .map(|(path, _)| path.clone())
-            .collect::<Vec<_>>();
-        steps.push(PlannedStep::ssh(
-            format!("ensure private archive {archive_dest}"),
+        let mut publish_names = artifact_names;
+        publish_names.push("appcast.xml".to_string());
+        steps.push(object_store::upload_files_step(
+            s3,
             format!(
-                "{sudo}install -d -m 750 -o {} -g {} {archive_dest}",
-                archive_owner.split(':').next().unwrap_or("root"),
-                archive_owner.split(':').nth(1).unwrap_or("root")
+                "publish {} → {}",
+                publish_names.join(" + "),
+                s3.dest_uri(&s3.prefix)
+            ),
+            &s3.prefix,
+            &items,
+        ));
+    } else {
+        let remote_subdir = cfg
+            .get("publish")
+            .and_then(|p| p.get("remote_subdir"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("downloads/mac")
+            .to_string();
+        let dest = format!("{root}/{remote_subdir}");
+        let owner = cfg
+            .get("publish")
+            .and_then(|p| p.get("owner"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("www-data:www-data")
+            .to_string();
+
+        steps.push(PlannedStep::ssh(
+            format!("ensure {dest}"),
+            format!(
+                "{sudo}install -d -m 755 -o {} -g {} {dest}",
+                owner.split(':').next().unwrap_or("root"),
+                owner.split(':').nth(1).unwrap_or("root")
             ),
         ));
+        // The feed is the one file every Sparkle client polls, and the publish below
+        // overwrites it. Keep the live one on the target, outside the download URL,
+        // so a failed verify — or a later `deliver rollback` — puts it back and stops
+        // clients updating into this build. With no feed before, the undo removes
+        // the new one. DMGs are not undone: they are additive, and a rollback cannot
+        // downgrade a client that already took the update.
+        let snapshot = format!("{root}/.deliver/macos-appcast/{remote_subdir}");
+        steps.push(
+            PlannedStep::ssh(
+                format!("snapshot live appcast → {snapshot}"),
+                format!(
+                    "{sudo}install -d -m 750 {snapshot} && \
+                     if [ -f {dest}/appcast.xml ]; then \
+                       {sudo}cp -p {dest}/appcast.xml {snapshot}/appcast.prev.xml && {sudo}rm -f {snapshot}/appcast.none; \
+                     else {sudo}rm -f {snapshot}/appcast.prev.xml && {sudo}touch {snapshot}/appcast.none; fi"
+                ),
+            )
+            .with_rollback(format!(
+                "if [ -f {snapshot}/appcast.prev.xml ]; then \
+                   {sudo}cp -p {snapshot}/appcast.prev.xml {dest}/.appcast.xml.rb && \
+                   {sudo}mv -f {dest}/.appcast.xml.rb {dest}/appcast.xml; \
+                 elif [ -f {snapshot}/appcast.none ]; then {sudo}rm -f {dest}/appcast.xml; \
+                 else echo 'macos-app: no appcast snapshot under {snapshot} to restore' >&2; exit 1; fi"
+            )),
+        );
+        // Additive on purpose: previously published DMGs must stay downloadable, or
+        // older clients lose their update path.
+        let mut publish_names = vec![dmg_name.clone()];
+        publish_names.extend(aliases.iter().cloned());
+        if let Some(name) = &notes_name {
+            publish_names.push(name.clone());
+        }
+        publish_names.extend(extras.iter().map(|(_, name)| name.clone()));
+        publish_names.push("appcast.xml".to_string());
         steps.push(PlannedStep::command(
             format!(
-                "archive {} → {}",
-                archives
-                    .iter()
-                    .map(|(_, name)| name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" + "),
+                "publish {} → {}",
+                publish_names.join(" + "),
                 ctx.dest_label()
             ),
-            ctx.copy_many(&archive_paths, &archive_dest, false),
-        ));
-        steps.push(PlannedStep::ssh(
-            "lock private Mac archives to the release operator",
-            format!(
-                "{sudo}chown {archive_owner} {} && {sudo}chmod 640 {}",
-                archives
+            ctx.copy_many(
+                &publish_names
                     .iter()
-                    .map(|(_, name)| shell_quote(&format!("{archive_dest}/{name}")))
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                archives
-                    .iter()
-                    .map(|(_, name)| shell_quote(&format!("{archive_dest}/{name}")))
-                    .collect::<Vec<_>>()
-                    .join(" ")
+                    .map(|n| format!("{stage}/{n}"))
+                    .collect::<Vec<_>>(),
+                &dest,
+                false,
             ),
         ));
-        for (_, name) in &archives {
-            steps.push(PlannedStep::ssh(
-                format!("verify private archive {name}"),
-                format!("test -s {}", shell_quote(&format!("{archive_dest}/{name}"))),
+        steps.push(PlannedStep::ssh(
+            format!("fix perms on {remote_subdir}"),
+            format!(
+                "{sudo}chown -R {owner} {dest} && \
+                 {sudo}find {dest} -type d -exec chmod 755 {{}} + && \
+                 {sudo}find {dest} -type f -exec chmod 644 {{}} +"
+            ),
+        ));
+    }
+
+    // Debug symbols and similar operator-only files belong in private storage,
+    // never under the public download URL.
+    if !archives.is_empty() {
+        if let Some(s3) = s3_publish.as_ref().filter(|s| s.archive_prefix.is_some()) {
+            let archive_prefix = s3.archive_prefix.as_deref().unwrap_or("");
+            let items: Vec<UploadItem> = archives
+                .iter()
+                .map(|(path, name)| UploadItem {
+                    local_path: path.clone(),
+                    dest_name: name.clone(),
+                    cache_control: None,
+                    attachment: false,
+                })
+                .collect();
+            steps.push(object_store::upload_files_step(
+                s3,
+                format!(
+                    "archive {} → {}",
+                    archives
+                        .iter()
+                        .map(|(_, name)| name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" + "),
+                    s3.dest_uri(archive_prefix)
+                ),
+                archive_prefix,
+                &items,
             ));
+
+            for (_, name) in &archives {
+                steps.push(object_store::verify_object_step(
+                    s3,
+                    format!("verify private archive {name}"),
+                    archive_prefix,
+                    name,
+                ));
+            }
+        } else {
+            let archive_subdir = cfg
+                .get("publish")
+                .and_then(|p| p.get("archive_remote_subdir"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(".deliver/macos-archives");
+            let archive_dest = format!("{root}/{archive_subdir}");
+            let archive_owner = cfg
+                .get("publish")
+                .and_then(|p| p.get("archive_owner"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("root:root");
+            let archive_paths = archives
+                .iter()
+                .map(|(path, _)| path.clone())
+                .collect::<Vec<_>>();
+            steps.push(PlannedStep::ssh(
+                format!("ensure private archive {archive_dest}"),
+                format!(
+                    "{sudo}install -d -m 750 -o {} -g {} {archive_dest}",
+                    archive_owner.split(':').next().unwrap_or("root"),
+                    archive_owner.split(':').nth(1).unwrap_or("root")
+                ),
+            ));
+            steps.push(PlannedStep::command(
+                format!(
+                    "archive {} → {}",
+                    archives
+                        .iter()
+                        .map(|(_, name)| name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" + "),
+                    ctx.dest_label()
+                ),
+                ctx.copy_many(&archive_paths, &archive_dest, false),
+            ));
+            steps.push(PlannedStep::ssh(
+                "lock private Mac archives to the release operator",
+                format!(
+                    "{sudo}chown {archive_owner} {} && {sudo}chmod 640 {}",
+                    archives
+                        .iter()
+                        .map(|(_, name)| shell_quote(&format!("{archive_dest}/{name}")))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    archives
+                        .iter()
+                        .map(|(_, name)| shell_quote(&format!("{archive_dest}/{name}")))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ),
+            ));
+            for (_, name) in &archives {
+                steps.push(PlannedStep::ssh(
+                    format!("verify private archive {name}"),
+                    format!("test -s {}", shell_quote(&format!("{archive_dest}/{name}"))),
+                ));
+            }
         }
     }
 
