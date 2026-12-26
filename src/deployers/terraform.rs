@@ -251,7 +251,10 @@ fn outputs_path_template(path: &str) -> Result<String> {
     if path.split(['/', '\\']).any(|part| part == "..") {
         bail!("terraform: `outputs_file` must not contain '..' ({path})");
     }
-    if path == "{work}" || path.starts_with("{work}/") || path.starts_with("{work}\\") {
+    if path == "{work}" {
+        bail!("terraform: `outputs_file` must name a file under {{work}}, not {{work}} itself");
+    }
+    if path.starts_with("{work}/") || path.starts_with("{work}\\") {
         return Ok(path.to_string());
     }
     repo_relative(path, "outputs_file")
@@ -417,7 +420,14 @@ pub fn input_files(cfg: &Value) -> Vec<String> {
     files
 }
 
-fn env_prefix(parsed: &TerraformConfig, ctx: &PlanContext) -> Result<(String, bool)> {
+struct ResolvedEnv {
+    pairs: Vec<(String, String)>,
+    prefix: String,
+    secret: bool,
+}
+
+fn resolve_env(parsed: &TerraformConfig, ctx: &PlanContext) -> Result<ResolvedEnv> {
+    let mut pairs = Vec::with_capacity(parsed.env.len());
     let mut prefix = String::new();
     let mut secret = false;
     for (name, raw) in &parsed.env {
@@ -426,8 +436,13 @@ fn env_prefix(parsed: &TerraformConfig, ctx: &PlanContext) -> Result<(String, bo
         }
         let value = expand_value(raw, ctx)?;
         prefix.push_str(&format!("export {name}={}; ", shell_quote(&value)));
+        pairs.push((name.clone(), value));
     }
-    Ok((prefix, secret))
+    Ok(ResolvedEnv {
+        pairs,
+        prefix,
+        secret,
+    })
 }
 
 fn plan_parent(plan_file: &str) -> String {
@@ -461,7 +476,11 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
         bail!("terraform: `plan_file` must not contain '..'");
     }
     let parent = plan_parent(&plan_file);
-    let (env, secret) = env_prefix(&parsed, ctx)?;
+    let ResolvedEnv {
+        pairs: env_pairs,
+        prefix: env,
+        secret,
+    } = resolve_env(&parsed, ctx)?;
 
     let mut steps = Vec::new();
 
@@ -548,11 +567,15 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
     ));
 
     if !parsed.allow_destroy {
-        steps.push(PlannedStep::terraform_guard(
-            format!("{} destroy guard ({})", parsed.binary, parsed.dir),
-            parsed.binary.clone(),
-            plan_file.clone(),
-            parsed.dir.clone(),
+        steps.push(mark_secret(
+            PlannedStep::terraform_guard(
+                format!("{} destroy guard ({})", parsed.binary, parsed.dir),
+                parsed.binary.clone(),
+                plan_file.clone(),
+                parsed.dir.clone(),
+                env_pairs.clone(),
+            ),
+            secret,
         ));
     }
 
@@ -581,6 +604,7 @@ pub fn compile(cfg: &Value, ctx: &PlanContext) -> Result<Vec<PlannedStep>> {
             parsed.binary.clone(),
             outputs_file,
             parsed.dir.clone(),
+            env_pairs,
         ));
     }
 
@@ -626,10 +650,16 @@ fn destroy_refusal(addresses: &[String]) -> String {
     msg
 }
 
-fn run_terraform(binary: &str, args: &[&str], cwd: &str) -> Result<std::process::Output> {
+fn run_terraform(
+    binary: &str,
+    args: &[&str],
+    cwd: &str,
+    env: &[(String, String)],
+) -> Result<std::process::Output> {
     Command::new(binary)
         .args(args)
         .current_dir(cwd)
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .output()
         .with_context(|| format!("terraform: failed to run {binary}"))
 }
@@ -651,9 +681,10 @@ pub fn run_destroy_guard(
     binary: &str,
     plan_file: &str,
     cwd: &str,
+    env: &[(String, String)],
     _json_mode: bool,
 ) -> Result<Option<String>> {
-    let output = run_terraform(binary, &["show", "-json", plan_file], cwd)?;
+    let output = run_terraform(binary, &["show", "-json", plan_file], cwd, env)?;
     if !output.status.success() {
         print_scrubbed(&output.stderr);
         return Ok(Some(format!(
@@ -719,9 +750,10 @@ pub fn run_outputs_export(
     binary: &str,
     outputs_file: &str,
     cwd: &str,
+    env: &[(String, String)],
     json_mode: bool,
 ) -> Result<Option<String>> {
-    let output = run_terraform(binary, &["output", "-json"], cwd)?;
+    let output = run_terraform(binary, &["output", "-json"], cwd, env)?;
     if !output.status.success() {
         print_scrubbed(&output.stderr);
         return Ok(Some(format!(
@@ -792,6 +824,7 @@ mod tests {
                 binary,
                 plan_file,
                 cwd,
+                ..
             } => {
                 assert_eq!(binary, "terraform");
                 assert_eq!(cwd, "infra/terraform");

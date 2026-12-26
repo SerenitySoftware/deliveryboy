@@ -602,24 +602,26 @@ fn run_step(
             binary,
             plan_file,
             cwd,
-        } => {
-            match crate::deployers::terraform::run_destroy_guard(binary, plan_file, cwd, json_mode)?
-            {
-                None => Ok(true.into()),
-                Some(failure) => Ok(StepResult {
-                    ok: false,
-                    failure: Some(failure),
-                }),
-            }
-        }
+            env,
+        } => match crate::deployers::terraform::run_destroy_guard(
+            binary, plan_file, cwd, env, json_mode,
+        )? {
+            None => Ok(true.into()),
+            Some(failure) => Ok(StepResult {
+                ok: false,
+                failure: Some(failure),
+            }),
+        },
         StepKind::TerraformOutputs {
             binary,
             outputs_file,
             cwd,
+            env,
         } => match crate::deployers::terraform::run_outputs_export(
             binary,
             outputs_file,
             cwd,
+            env,
             json_mode,
         )? {
             None => Ok(true.into()),

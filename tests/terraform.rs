@@ -36,6 +36,9 @@ set -eu
 LOG='{log}'
 KIND='{plan_kind}'
 printf '%s\n' "$*" >> "$LOG"
+if [ -n "${{TF_TEST_ENV:-}}" ]; then
+  printf 'env:%s=%s\n' "${{1-}}" "$TF_TEST_ENV" >> "$LOG"
+fi
 cmd="${{1-}}"
 shift || true
 case "$cmd" in
@@ -237,5 +240,46 @@ fn outputs_file_is_written_with_mode_0600_and_values_stay_out_of_logs() {
     assert!(
         !body.contains("https://app.example.test"),
         "output values leaked into logs:\n{body}"
+    );
+}
+
+#[test]
+fn env_is_forwarded_to_destroy_guard_and_outputs_without_leaking_secrets() {
+    let fixture = Fixture::new("env-forward");
+    fixture.shim("clean");
+    fs::write(
+        fixture.dir.join(".env.tf"),
+        "TF_BACKEND_TOKEN=tf-backend-secret-token-99\n",
+    )
+    .unwrap();
+    fs::write(
+        fixture.dir.join(".deliver.yml"),
+        "version: 1\napp: demo\nsecrets:\n  providers:\n    - file: .env.tf\n  vars:\n    TF_BACKEND_TOKEN: {required: true}\ndefaults: {target: local}\ntargets:\n  local: {method: local, dir: .}\nservices:\n  infra:\n    deployer: terraform\n    config:\n      dir: infra\n      outputs_file: tf-outputs.json\n      env:\n        TF_TEST_ENV: \"{secret:TF_BACKEND_TOKEN}\"\n",
+    )
+    .unwrap();
+
+    let plan_out = fixture.run(&["plan", "--json"]);
+    let plan_body = text(&plan_out);
+    assert!(plan_out.status.success(), "{plan_body}");
+    assert!(
+        !plan_body.contains("tf-backend-secret-token-99"),
+        "secret leaked into plan --json:\n{plan_body}"
+    );
+
+    let out = deploy(&fixture);
+    let body = text(&out);
+    assert!(out.status.success(), "{body}");
+    assert!(
+        !body.contains("tf-backend-secret-token-99"),
+        "secret leaked into deploy output:\n{body}"
+    );
+    let log = fixture.log();
+    assert!(
+        log.contains("env:show=tf-backend-secret-token-99"),
+        "show -json did not receive config.env:\n{log}"
+    );
+    assert!(
+        log.contains("env:output=tf-backend-secret-token-99"),
+        "output -json did not receive config.env:\n{log}"
     );
 }

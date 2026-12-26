@@ -132,6 +132,8 @@ pub enum StepKind {
         binary: String,
         plan_file: String,
         cwd: String,
+        #[serde(skip_serializing)]
+        env: Vec<(String, String)>,
     },
     /// Capture `terraform output -json` after apply and write it atomically.
     /// Output values stay out of logs.
@@ -139,6 +141,8 @@ pub enum StepKind {
         binary: String,
         outputs_file: String,
         cwd: String,
+        #[serde(skip_serializing)]
+        env: Vec<(String, String)>,
     },
 }
 
@@ -526,6 +530,7 @@ impl PlannedStep {
         binary: impl Into<String>,
         plan_file: impl Into<String>,
         cwd: impl Into<String>,
+        env: Vec<(String, String)>,
     ) -> Self {
         Self {
             label: label.into(),
@@ -533,6 +538,7 @@ impl PlannedStep {
                 binary: binary.into(),
                 plan_file: plan_file.into(),
                 cwd: cwd.into(),
+                env,
             },
             rollback: None,
             rollback_hint: None,
@@ -557,6 +563,7 @@ impl PlannedStep {
         binary: impl Into<String>,
         outputs_file: impl Into<String>,
         cwd: impl Into<String>,
+        env: Vec<(String, String)>,
     ) -> Self {
         Self {
             label: label.into(),
@@ -564,6 +571,7 @@ impl PlannedStep {
                 binary: binary.into(),
                 outputs_file: outputs_file.into(),
                 cwd: cwd.into(),
+                env,
             },
             rollback: None,
             rollback_hint: None,
