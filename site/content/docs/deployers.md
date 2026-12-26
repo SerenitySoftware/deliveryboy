@@ -10,11 +10,15 @@ A deployer turns one service block into ordered steps. Deployers do not hide the
 
 Build a Hugo site, package its output, and pass the release to the file deployer. Releases use new directories and an atomic live-path switch.
 
+When `s3:` is configured, Delivery Boy builds the site and syncs `public/` directly to the bucket with `aws s3 sync` instead of packaging a tarball for an SSH target (see [Object storage (`s3:`)](#object-storage-s3)).
+
 ## `files`
 
 Ship a file, directory, or prepared archive. Use it for static output and other complete artifacts that do not need a container.
 
 A directory is packaged and released atomically. With `build:`, `src` is the build's output and is treated as a directory even before the first build has made it — so a fresh clone deploys the same way as a working copy — unless it names an archive (`.tar.gz`, `.tgz`).
+
+When `s3:` is configured, Delivery Boy syncs a directory with `aws s3 sync` or uploads a single file with `aws s3 cp` directly to the bucket instead of shipping to an SSH target (see [Object storage (`s3:`)](#object-storage-s3)).
 
 Old releases are pruned to `keep_releases` (default 5) after the service's `verify:` checks pass, never before them, and a failed release prunes nothing. The live release and the one `.deliver-previous` names are always spared on top of that count, so a rollback — automatic or `deliver rollback --to` — always has somewhere to go, even with `keep_releases: 1`.
 
@@ -102,6 +106,39 @@ Build, sign, notarize, and publish a macOS app and Sparkle appcast. Delivery Boy
 This deployer needs the Apple signing and notarization tools on a macOS release host. Review its plan for the archive, appcast, and publish paths before the first live release.
 
 Before publishing, it copies the live `appcast.xml` to `.deliver/macos-appcast/` under the target directory. A failed verify, Ctrl-C, or `deliver rollback` puts that feed back (or removes the feed when there was none), so clients stop updating into the build. Published DMGs stay in place, and a client that already updated keeps the new build.
+
+When `publish.s3:` is configured, Delivery Boy uploads the DMG, aliases, release notes, and extras before `appcast.xml` directly to the bucket — setting long-lived immutable cache headers on versioned artifacts and short `must-revalidate` headers on aliases and `appcast.xml` unless `cache_control` overrides them. Set `publish.s3.archive_prefix` to upload private `publish.archive` files (such as dSYMs) to a separate prefix and verify them with `head-object` (see [Object storage (`s3:`)](#object-storage-s3)).
+
+## Object storage (`s3:`)
+
+The `files`, `hugo`, and `macos-app` (`publish.s3`) deployers share one `s3:` block for publishing to AWS S3 and S3-compatible stores such as Cloudflare R2, DigitalOcean Spaces, and MinIO. Publishing runs locally using the `aws` CLI on `PATH` and requires no SSH target when all artifacts go to object storage.
+
+```yaml
+s3:
+  bucket: example-downloads
+  prefix: downloads/mac
+  endpoint: https://<account>.r2.cloudflarestorage.com
+  region: auto
+  access_key_id: "{secret:R2_ACCESS_KEY_ID}"
+  secret_access_key: "{secret:R2_SECRET_ACCESS_KEY}"
+  # cache_control: "public, max-age=300"
+  # delete: true                  # files/hugo directory sync only (default false)
+  # archive_prefix: symbols/mac   # macos-app private archives (e.g. dSYMs)
+```
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `bucket` | *(required)* | Target bucket name (must not contain `/`). |
+| `prefix` | `""` | Optional key prefix inside the bucket. |
+| `endpoint` | *(AWS default)* | Custom S3 endpoint URL. When set, Delivery Boy sets `AWS_REQUEST_CHECKSUM_CALCULATION=when_required` and `AWS_RESPONSE_CHECKSUM_VALIDATION=when_required` for compatibility with stores such as Cloudflare R2. |
+| `region` | `auto` when `endpoint` is set | Region passed to `--region` and `AWS_DEFAULT_REGION`. |
+| `access_key_id` | *(ambient AWS env)* | Access key ID passed via `AWS_ACCESS_KEY_ID`. Supports `{secret:NAME}`. |
+| `secret_access_key` | *(ambient AWS env)* | Secret access key passed via `AWS_SECRET_ACCESS_KEY`. Supports `{secret:NAME}`. |
+| `cache_control` | *(deployer default)* | Explicit `Cache-Control` header for uploaded objects. |
+| `delete` | `false` | Pass `--delete` to `aws s3 sync` for `files` and `hugo` directory syncs. |
+| `archive_prefix` | *(none)* | Optional private key prefix for `macos-app` `publish.archive` files. |
+
+Credentials resolved from `{secret:NAME}` are passed through process environment variables and redacted from `deliver plan` output.
 
 ## `terraform`
 

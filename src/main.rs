@@ -16,6 +16,7 @@ mod lock;
 mod logs;
 mod maintenance;
 mod notifications;
+mod object_store;
 mod plan;
 mod preflight;
 mod readback;
