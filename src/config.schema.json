@@ -600,6 +600,11 @@
         "extra_args": {
           "description": "Additional CLI arguments for plan and apply.",
           "$ref": "#/definitions/stringList"
+        },
+        "preflight_init": {
+          "description": "Preflight runs a full `init -input=false` (backend included, needs backend credentials) instead of `init -backend=false`. Default false.",
+          "type": "boolean",
+          "default": false
         }
       }
     }

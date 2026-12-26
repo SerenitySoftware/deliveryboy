@@ -46,6 +46,9 @@ pub struct TerraformConfig {
     pub parallelism: Option<u64>,
     pub outputs_file: Option<String>,
     pub extra_args: Vec<String>,
+    /// Preflight runs a full `init` (backend included) instead of the
+    /// offline `init -backend=false`. Needs backend credentials.
+    pub preflight_init: bool,
 }
 
 fn expand(template: &str, ctx: &PlanContext) -> String {
@@ -372,6 +375,16 @@ pub fn parse_config(cfg: &Value) -> Result<TerraformConfig> {
 
     let extra_args = string_list(cfg, "extra_args")?;
 
+    if cfg.get("preflight_init").is_some()
+        && cfg
+            .get("preflight_init")
+            .and_then(|v| v.as_bool())
+            .is_none()
+    {
+        bail!("terraform: `preflight_init` must be true or false");
+    }
+    let preflight_init = cfg_bool(cfg, "preflight_init", false);
+
     Ok(TerraformConfig {
         dir,
         binary,
@@ -387,20 +400,14 @@ pub fn parse_config(cfg: &Value) -> Result<TerraformConfig> {
         parallelism,
         outputs_file,
         extra_args,
+        preflight_init,
     })
 }
 
-/// Repo files this deployer reads: the Terraform root, var files, and
-/// file-like backend config entries (those without `=`).
-///
-/// Preflight will call this in a later change; keep it exported now so that
-/// wiring does not have to rediscover the paths.
-#[allow(dead_code)]
-pub fn input_files(cfg: &Value) -> Vec<String> {
+/// The Terraform root and the repo files this deployer reads besides it: var
+/// files and file-like backend config entries (those without `=`).
+pub fn terraform_inputs(cfg: &Value) -> (Option<String>, Vec<String>) {
     let mut files = Vec::new();
-    if let Some(dir) = cfg_str(cfg, "dir") {
-        files.push(dir);
-    }
     if let Some(seq) = cfg.get("var_files").and_then(|v| v.as_sequence()) {
         for item in seq {
             if let Some(path) = item.as_str() {
@@ -417,7 +424,15 @@ pub fn input_files(cfg: &Value) -> Vec<String> {
             }
         }
     }
-    files
+    (cfg_str(cfg, "dir"), files)
+}
+
+/// Repo files this deployer reads: the Terraform root, var files, and
+/// file-like backend config entries (those without `=`).
+#[cfg(test)]
+pub fn input_files(cfg: &Value) -> Vec<String> {
+    let (dir, files) = terraform_inputs(cfg);
+    dir.into_iter().chain(files).collect()
 }
 
 struct ResolvedEnv {

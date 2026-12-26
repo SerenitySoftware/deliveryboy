@@ -42,6 +42,17 @@ fi
 cmd="${{1-}}"
 shift || true
 case "$cmd" in
+  version)
+    echo "Terraform v0.0.0-fixture"
+    exit 0
+    ;;
+  validate)
+    if [ -f "{dir}/validate-fails" ]; then
+      printf 'Error: Unsupported argument\n  on main.tf line 1: bogus = true\n' >&2
+      exit 1
+    fi
+    exit 0
+    ;;
   init|apply)
     exit 0
     ;;
@@ -93,11 +104,14 @@ JSON
 esac
 "#,
             log = log.display(),
+            dir = self.dir.display(),
             plan_kind = plan_kind
         );
-        let path = self.dir.join("bin/terraform");
-        fs::write(&path, script).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        for name in ["terraform", "tofu"] {
+            let path = self.dir.join("bin").join(name);
+            fs::write(&path, &script).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
 
     fn config(&self, extra: &str) {
@@ -281,5 +295,151 @@ fn env_is_forwarded_to_destroy_guard_and_outputs_without_leaking_secrets() {
     assert!(
         log.contains("env:output=tf-backend-secret-token-99"),
         "output -json did not receive config.env:\n{log}"
+    );
+}
+
+fn preflight(fixture: &Fixture) -> Output {
+    fixture.run(&["preflight"])
+}
+
+#[test]
+fn preflight_passes_offline_and_never_plans_or_applies() {
+    let fixture = Fixture::new("pf-pass");
+    fixture.shim("clean");
+    fixture.config("");
+    let out = preflight(&fixture);
+    let body = text(&out);
+    assert!(out.status.success(), "{body}");
+    assert!(body.contains("`terraform version` answers"), "{body}");
+    assert!(body.contains("`terraform validate` passes"), "{body}");
+    let log = fixture.log();
+    assert!(log.contains("init -input=false -backend=false"), "{log}");
+    assert!(log.contains("validate -no-color"), "{log}");
+    for forbidden in ["plan ", "apply ", "workspace ", "output ", "show "] {
+        assert!(!log.contains(forbidden), "{log}");
+    }
+}
+
+#[test]
+fn preflight_skips_init_when_already_initialized() {
+    let fixture = Fixture::new("pf-initialized");
+    fixture.shim("clean");
+    fixture.config("");
+    fs::create_dir_all(fixture.dir.join("infra/.terraform")).unwrap();
+    let out = preflight(&fixture);
+    assert!(out.status.success(), "{}", text(&out));
+    let log = fixture.log();
+    assert!(!log.contains("init"), "{log}");
+    assert!(log.contains("validate -no-color"), "{log}");
+}
+
+#[test]
+fn preflight_init_opt_in_initializes_the_backend() {
+    let fixture = Fixture::new("pf-init");
+    fixture.shim("clean");
+    fixture.config("      preflight_init: true\n");
+    let out = preflight(&fixture);
+    assert!(out.status.success(), "{}", text(&out));
+    let log = fixture.log();
+    assert!(log.contains("init -input=false -no-color"), "{log}");
+    assert!(!log.contains("-backend=false"), "{log}");
+}
+
+#[test]
+fn preflight_uses_the_configured_binary() {
+    let fixture = Fixture::new("pf-tofu");
+    fixture.shim("clean");
+    fixture.config("      binary: tofu\n");
+    let out = preflight(&fixture);
+    let body = text(&out);
+    assert!(out.status.success(), "{body}");
+    assert!(body.contains("`tofu validate` passes"), "{body}");
+}
+
+#[test]
+fn preflight_refuses_a_missing_binary() {
+    let fixture = Fixture::new("pf-nobin");
+    fixture.shim("clean");
+    fixture.config("      binary: tofu-missing\n");
+    let out = preflight(&fixture);
+    let body = text(&out);
+    assert!(!out.status.success(), "{body}");
+    assert_eq!(
+        body.matches("required tool not installed locally: tofu-missing")
+            .count(),
+        1,
+        "{body}"
+    );
+}
+
+#[test]
+fn preflight_refuses_a_missing_dir_var_file_and_backend_file() {
+    let fixture = Fixture::new("pf-inputs");
+    fixture.shim("clean");
+    fixture.config("      var_files: [infra/prod.tfvars]\n      backend_config: [infra/backend.hcl, \"bucket=demo\"]\n");
+    let out = preflight(&fixture);
+    let body = text(&out);
+    assert!(!out.status.success(), "{body}");
+    assert!(body.contains("infra/prod.tfvars"), "{body}");
+    assert!(body.contains("infra/backend.hcl"), "{body}");
+    assert!(!body.contains("bucket=demo"), "{body}");
+    assert!(!fixture.log().contains("validate"), "{}", fixture.log());
+
+    fs::remove_dir_all(fixture.dir.join("infra")).unwrap();
+    let body = text(&preflight(&fixture));
+    assert!(
+        body.contains("missing file referenced by config: infra"),
+        "{body}"
+    );
+}
+
+#[test]
+fn preflight_refuses_a_root_without_terraform_files() {
+    let fixture = Fixture::new("pf-empty");
+    fixture.shim("clean");
+    fixture.config("");
+    fs::remove_file(fixture.dir.join("infra/main.tf")).unwrap();
+    fs::write(fixture.dir.join("infra/notes.txt"), "x").unwrap();
+    let out = preflight(&fixture);
+    let body = text(&out);
+    assert!(!out.status.success(), "{body}");
+    assert!(body.contains("has no .tf or .tf.json files"), "{body}");
+
+    fs::write(fixture.dir.join("infra/main.tf.json"), "{}").unwrap();
+    assert!(preflight(&fixture).status.success());
+}
+
+#[test]
+fn preflight_reports_a_failing_validate_cleanly() {
+    let fixture = Fixture::new("pf-validate");
+    fixture.shim("clean");
+    fixture.config("");
+    fs::write(fixture.dir.join("validate-fails"), "").unwrap();
+    let out = preflight(&fixture);
+    let body = text(&out);
+    assert!(!out.status.success(), "{body}");
+    assert!(
+        body.contains("`terraform validate` rejects infra"),
+        "{body}"
+    );
+    assert!(body.contains("Unsupported argument"), "{body}");
+    assert!(!fixture.log().contains("plan "), "{}", fixture.log());
+}
+
+#[test]
+fn preflight_names_env_secrets_nothing_provides() {
+    let fixture = Fixture::new("pf-secret");
+    fixture.shim("clean");
+    fs::write(
+        fixture.dir.join(".deliver.yml"),
+        "version: 1\napp: demo\nsecrets:\n  vars:\n    TF_BACKEND_TOKEN: {required: true}\ndefaults: {target: local}\ntargets:\n  local: {method: local, dir: .}\nservices:\n  infra:\n    deployer: terraform\n    config:\n      dir: infra\n      env:\n        TF_TOKEN: \"{secret:TF_BACKEND_TOKEN}\"\n",
+    )
+    .unwrap();
+    let out = preflight(&fixture);
+    let body = text(&out);
+    assert!(!out.status.success(), "{body}");
+    assert!(
+        body.contains("env TF_TOKEN needs secret 'TF_BACKEND_TOKEN'"),
+        "{body}"
     );
 }
