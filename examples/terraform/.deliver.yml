@@ -1,0 +1,43 @@
+# yaml-language-server: $schema=https://deliveryboy.app/schema/v1.json
+# Generic example pairing a `terraform` `infra` service with a downstream
+# service that consumes `outputs_file`. Review and adapt before deploying.
+version: 1
+app: example-stack
+
+defaults:
+  target: local
+
+targets:
+  local:
+    method: local
+    dir: .
+  production:
+    host: app.example.com
+    user: deploy
+    port: 22
+    dir: /var/www/example
+
+services:
+  infra:
+    deployer: terraform
+    target: local
+    config:
+      dir: infra/terraform
+      binary: terraform
+      workspace: production
+      var_files: [prod.tfvars]
+      vars:
+        app_version: "{version}"
+      backend_config: [backend.hcl]
+      lock_timeout: 5m
+      allow_destroy: false
+      outputs_file: "{work}/tf-outputs.json"
+
+  app:
+    deployer: commands
+    target: production
+    needs: [infra]
+    config:
+      steps:
+        - command: "jq -r '.endpoint.value' {work}/tf-outputs.json > {work}/endpoint.txt"
+        - ssh: "cd /var/www/example && ./bin/reload.sh"
