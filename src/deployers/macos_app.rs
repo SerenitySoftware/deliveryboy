@@ -200,7 +200,7 @@ Tag the commit (e.g. `git tag -a v0.4.1 -m v0.4.1`) or run `deliver deploy --ver
             if cfg_bool(cfg, "allow_dirty", false) {
                 "echo 'skipping clean-tree check (allow_dirty)'".to_string()
             } else {
-                "test -z \"$(git status --porcelain)\" \
+                "test -z \"$(git -c core.fsmonitor=false status --porcelain)\" \
                    || { echo 'macos-app: working tree is dirty — commit or stash; a release must match a commit' >&2; exit 1; }"
                     .to_string()
             }

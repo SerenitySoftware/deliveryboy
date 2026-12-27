@@ -2493,6 +2493,12 @@ fn macos_app_compiles_the_release_lifecycle() {
     }
     // Version + build are passed to the lane, not invented by it.
     assert!(text.contains("VERSION=1.0.0 BUILD="), "{text}");
+    // Clean-tree guard disables core.fsmonitor so ephemeral worktrees don't
+    // spin up or wait on fsmonitor daemons inherited from the main repo config.
+    assert!(
+        text.contains("git -c core.fsmonitor=false status --porcelain"),
+        "{text}"
+    );
     // Appcast is seeded from the live feed so old items survive.
     assert!(
         text.contains("curl -fsS https://demo.example.md/download/mac/appcast.xml -o"),

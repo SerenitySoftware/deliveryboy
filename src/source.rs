@@ -18,8 +18,59 @@
 //! itself (tags are made there).
 
 use anyhow::{bail, Context, Result};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+
+/// Temporarily appends `core.fsmonitor=false` to Git's `GIT_CONFIG_*`
+/// environment variables so any `git` invocation inside an ephemeral scratch
+/// worktree (including build/guard steps) does not inherit `core.fsmonitor=true`
+/// from the main repository config and spin up or wait on an fsmonitor daemon.
+struct FsmonitorEnvGuard {
+    prev_count: Option<OsString>,
+    key_var: String,
+    prev_key: Option<OsString>,
+    val_var: String,
+    prev_val: Option<OsString>,
+}
+
+impl FsmonitorEnvGuard {
+    fn disable() -> Option<Self> {
+        let prev_count = std::env::var_os("GIT_CONFIG_COUNT");
+        let n = match &prev_count {
+            None => 0,
+            Some(v) => v.to_str()?.parse::<usize>().ok()?,
+        };
+        let key_var = format!("GIT_CONFIG_KEY_{n}");
+        let val_var = format!("GIT_CONFIG_VALUE_{n}");
+        let prev_key = std::env::var_os(&key_var);
+        let prev_val = std::env::var_os(&val_var);
+        std::env::set_var(&key_var, "core.fsmonitor");
+        std::env::set_var(&val_var, "false");
+        std::env::set_var("GIT_CONFIG_COUNT", (n + 1).to_string());
+        Some(Self {
+            prev_count,
+            key_var,
+            prev_key,
+            val_var,
+            prev_val,
+        })
+    }
+}
+
+impl Drop for FsmonitorEnvGuard {
+    fn drop(&mut self) {
+        fn restore(name: &str, prev: Option<&OsString>) {
+            match prev {
+                Some(val) => std::env::set_var(name, val),
+                None => std::env::remove_var(name),
+            }
+        }
+        restore("GIT_CONFIG_COUNT", self.prev_count.as_ref());
+        restore(&self.key_var, self.prev_key.as_ref());
+        restore(&self.val_var, self.prev_val.as_ref());
+    }
+}
 
 /// Where `root` sits inside its git repository, as git spells it: `""` at the
 /// top, `"services/api/"` below it. `None` when `root` is not in a work tree.
@@ -46,6 +97,7 @@ pub struct Export {
     /// The checkout root's counterpart in the copy, where the run works.
     pub root: PathBuf,
     entered_from: Option<PathBuf>,
+    fsmonitor_guard: Option<FsmonitorEnvGuard>,
 }
 
 impl Export {
@@ -91,23 +143,33 @@ impl Export {
                 dir.join(prefix)
             },
             entered_from: None,
+            fsmonitor_guard: None,
         })
     }
 
     /// Make the copy the process's working directory. Every local step runs
     /// with relative paths (`docker build … src`, `./scripts/release.sh`), so
     /// this is what points them at the commit instead of the checkout.
+    ///
+    /// Also disables `core.fsmonitor` via Git's `GIT_CONFIG_*` environment
+    /// variables for the lifetime of the entered worktree so short-lived
+    /// checkouts do not spin up or wait on fsmonitor daemons inherited from the
+    /// main repo config.
     pub fn enter(&mut self) -> Result<()> {
         let here = std::env::current_dir().ok();
         std::env::set_current_dir(&self.root)
             .with_context(|| format!("could not enter {}", self.root.display()))?;
         self.entered_from = here;
+        if self.fsmonitor_guard.is_none() {
+            self.fsmonitor_guard = FsmonitorEnvGuard::disable();
+        }
         Ok(())
     }
 }
 
 impl Drop for Export {
     fn drop(&mut self) {
+        self.fsmonitor_guard.take();
         if let Some(previous) = self.entered_from.take() {
             let _ = std::env::set_current_dir(previous);
         }
