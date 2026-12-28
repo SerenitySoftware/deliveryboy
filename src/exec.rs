@@ -229,11 +229,12 @@ fn undo_manual(undo: &Undo) -> String {
     if undo.secret {
         return "(secret rollback command hidden)".to_string();
     }
-    crate::remote::format_manual_command(
-        &undo.target,
-        &undo.host,
-        undo.manual_command.as_deref().unwrap_or(&undo.command),
-    )
+    let cmd = undo.manual_command.as_deref().unwrap_or(&undo.command);
+    if undo.local {
+        // A local Command undo runs on this machine, never over ssh.
+        return scrub(cmd);
+    }
+    crate::remote::format_manual_command(&undo.target, &undo.host, cmd)
 }
 
 fn run_undo_captured(
@@ -1536,6 +1537,14 @@ mod tests {
         visible.secret = false;
         let shown = undo_manual(&visible);
         assert!(shown.contains("restore with secret-value"), "{shown}");
+
+        // A local undo on a remote target is run by hand locally, not over ssh.
+        visible.target =
+            serde_yaml::from_str("{host: box.example.md, user: root, dir: /srv}").unwrap();
+        let local = undo_manual(&visible);
+        assert_eq!(local, "restore with secret-value");
+        visible.local = false;
+        assert!(undo_manual(&visible).starts_with("ssh "));
     }
 }
 
