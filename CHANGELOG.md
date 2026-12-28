@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.1 — 2026-12-28
+
+### Changed
+
+- Snapshot and roll back S3 `macos-app` appcast feeds when verification fails, and treat a secret `archive_prefix` as a secret S3 field (#110).
+- Disable `core.fsmonitor` for git commands in scratch deploy worktrees and the `macos-app` clean-tree check so short-lived checkouts do not spin up or wait on fsmonitor daemons (#109).
+
 ## 0.6.0 — 2026-12-26
 
 ### Added
