@@ -2782,7 +2782,57 @@ services:
         "{raw}"
     );
 
-    let pub_step = find_step("s3://demo-bucket/downloads/mac");
+    let snapshot_at = steps
+        .iter()
+        .position(|s| {
+            s["label"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("snapshot live appcast")
+        })
+        .expect("missing S3 appcast snapshot");
+    let artifacts_at = steps
+        .iter()
+        .position(|s| {
+            let label = s["label"].as_str().unwrap_or("");
+            label.starts_with("publish ") && label.contains("Demo-1.0.0.dmg")
+        })
+        .expect("missing S3 artifact publish");
+    let appcast_at = steps
+        .iter()
+        .position(|s| {
+            s["label"].as_str().unwrap_or("")
+                == "publish appcast.xml → s3://demo-bucket/downloads/mac"
+        })
+        .expect("missing S3 appcast publish");
+    assert!(
+        snapshot_at < artifacts_at && artifacts_at < appcast_at,
+        "{raw}"
+    );
+
+    let snapshot = &steps[snapshot_at];
+    assert_eq!(snapshot["secret"], serde_json::json!(true));
+    let snap_cmd = snapshot["kind"]["Command"]["command"].as_str().unwrap();
+    assert!(
+        snap_cmd.contains("s3://demo-bucket/downloads/mac/appcast.xml"),
+        "{snap_cmd}"
+    );
+    assert!(
+        snap_cmd.contains("s3://demo-bucket/.deliver/macos-appcast/downloads/mac/appcast.prev.xml"),
+        "{snap_cmd}"
+    );
+    assert!(snap_cmd.contains("NoSuchKey"), "{snap_cmd}");
+    let snap_undo = snapshot["rollback"].as_str().expect("snapshot has no undo");
+    assert!(
+        snap_undo.contains("application/xml; charset=utf-8"),
+        "{snap_undo}"
+    );
+    assert!(
+        snap_undo.contains("public, max-age=60, must-revalidate"),
+        "{snap_undo}"
+    );
+
+    let pub_step = &steps[artifacts_at];
     assert_eq!(pub_step["secret"], serde_json::json!(true));
     assert_eq!(pub_step["upload_lock"], serde_json::json!(true));
     let cmd = pub_step["kind"]["Command"]["command"].as_str().unwrap();
@@ -2795,15 +2845,37 @@ services:
         cmd.contains("--content-disposition 'attachment; filename=\"Demo-1.0.0.dmg\"'"),
         "{cmd}"
     );
-    // Artifacts upload before appcast.xml so a mid-upload failure leaves the feed untouched.
-    let dmg_pos = cmd
-        .find("s3://demo-bucket/downloads/mac/Demo-1.0.0.dmg")
-        .unwrap();
-    let alias_pos = cmd.find("s3://demo-bucket/downloads/mac/Demo.dmg").unwrap();
-    let appcast_pos = cmd
-        .find("s3://demo-bucket/downloads/mac/appcast.xml")
-        .unwrap();
-    assert!(dmg_pos < appcast_pos && alias_pos < appcast_pos, "{cmd}");
+    assert!(
+        cmd.contains("s3://demo-bucket/downloads/mac/Demo-1.0.0.dmg"),
+        "{cmd}"
+    );
+    assert!(
+        cmd.contains("s3://demo-bucket/downloads/mac/Demo.dmg"),
+        "{cmd}"
+    );
+    assert!(
+        !cmd.contains("s3://demo-bucket/downloads/mac/appcast.xml"),
+        "artifacts must upload before the feed: {cmd}"
+    );
+
+    let appcast_step = &steps[appcast_at];
+    let appcast_cmd = appcast_step["kind"]["Command"]["command"].as_str().unwrap();
+    assert!(
+        appcast_cmd.contains("s3://demo-bucket/downloads/mac/appcast.xml"),
+        "{appcast_cmd}"
+    );
+    let undo = appcast_step["rollback"]
+        .as_str()
+        .expect("appcast publish has no undo");
+    assert!(undo.contains("aws s3 rm"), "{undo}");
+    assert!(undo.contains("application/xml; charset=utf-8"), "{undo}");
+
+    let out = run_in(&dir, &["rollback", "--dry-run"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !text.contains("nothing in this config is rollback-able"),
+        "{text}"
+    );
 
     // Private archive uploads to symbols/mac and verifies with head-object.
     let arch_step = find_step("s3://demo-bucket/symbols/mac");
@@ -2814,6 +2886,76 @@ services:
         head_cmd.contains("aws s3api head-object --bucket 'demo-bucket' --key 'symbols/mac/Demo-1.0.0.dSYM.tar.gz'"),
         "{head_cmd}"
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_app_s3_archive_prefix_secret_marks_archive_steps_secret() {
+    let dir = tmpdir("macos-s3-archive-secret");
+    std::fs::create_dir_all(dir.join("notes")).unwrap();
+    std::fs::write(dir.join("notes/1.0.0.html"), "<p>notes</p>").unwrap();
+    std::fs::write(
+        dir.join(".env.deploy"),
+        "ARCHIVE_PREFIX=private-symbols-never-print\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(".deliver.yml"),
+        r#"
+version: 1
+app: demo
+defaults: {target: production}
+targets:
+  production: {host: box.example.md, user: root, dir: /var/universal/demo}
+secrets:
+  providers:
+    - file: .env.deploy
+  define:
+    ARCHIVE_PREFIX: {}
+services:
+  macos:
+    deployer: macos-app
+    config:
+      lane: release
+      dmg: build/Demo-{version}.dmg
+      appcast:
+        url: https://downloads.example.md/mac/appcast.xml
+        download_url_prefix: https://downloads.example.md/mac/
+        notes: notes/{version}.html
+        ed_key_keychain: demo-sparkle-private
+      publish:
+        s3:
+          bucket: demo-bucket
+          prefix: downloads/mac
+          archive_prefix: "{secret:ARCHIVE_PREFIX}"
+        archive:
+          - build/Demo-{version}.dSYM.tar.gz
+"#,
+    )
+    .unwrap();
+    git_init_tagged(&dir, "1.0.0");
+
+    let out = run_in(&dir, &["plan", "--json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let raw = String::from_utf8_lossy(&out.stdout);
+    assert!(!raw.contains("private-symbols-never-print"), "{raw}");
+    let plan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let steps = plan[0]["steps"].as_array().unwrap();
+    let archive = steps
+        .iter()
+        .find(|s| {
+            s["label"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Demo-1.0.0.dSYM.tar.gz")
+                && s["label"].as_str().unwrap_or("").starts_with("archive ")
+        })
+        .unwrap_or_else(|| panic!("missing archive step: {raw}"));
+    assert_eq!(archive["secret"], serde_json::json!(true), "{raw}");
 }
 
 #[cfg(target_os = "macos")]
