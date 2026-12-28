@@ -335,6 +335,72 @@ Sparkle orders updates by this number, so clients would never see the update\" >
 
     // --- publish -------------------------------------------------------------
     if let Some(ref s3) = s3_publish {
+        // Snapshot the live Sparkle feed before any upload. Keep it in the
+        // bucket under `.deliver/`, outside the public download prefix, so a
+        // failed verify, Ctrl-C, or a later `deliver rollback` can put it back
+        // (or remove the feed when there was none). DMGs stay: they are additive.
+        let snapshot_prefix = if s3.prefix.is_empty() {
+            ".deliver/macos-appcast".to_string()
+        } else {
+            format!(".deliver/macos-appcast/{}", s3.prefix)
+        };
+        let live_key = s3.key(&s3.prefix, "appcast.xml");
+        let prev_key = s3.key(&snapshot_prefix, "appcast.prev.xml");
+        let none_key = s3.key(&snapshot_prefix, "appcast.none");
+        let appcast_uri = s3.object_uri(&s3.prefix, "appcast.xml");
+        let prev_uri = s3.object_uri(&snapshot_prefix, "appcast.prev.xml");
+        let none_uri = s3.object_uri(&snapshot_prefix, "appcast.none");
+        let flags = s3.aws_flags();
+        let bucket_q = shell_quote(&s3.bucket);
+        let live_key_q = shell_quote(&live_key);
+        let prev_key_q = shell_quote(&prev_key);
+        let none_key_q = shell_quote(&none_key);
+        let uri_q = shell_quote(&appcast_uri);
+        let prev_uri_q = shell_quote(&prev_uri);
+        let none_uri_q = shell_quote(&none_uri);
+        let missing = "grep -Eqi '404|NoSuchKey|Not Found|NotFound'";
+        let restore_appcast = format!(
+            "set -e; ERR=$(mktemp); \
+             if aws s3api head-object --bucket {bucket_q} --key {prev_key_q}{flags} >/dev/null 2>\"$ERR\"; then \
+               rm -f \"$ERR\"; \
+               aws s3 cp {prev_uri_q} {uri_q}{flags} --content-type {} --cache-control {}; \
+             elif {missing} \"$ERR\"; then \
+               rm -f \"$ERR\"; \
+               if aws s3api head-object --bucket {bucket_q} --key {none_key_q}{flags} >/dev/null 2>\"$ERR\"; then \
+                 rm -f \"$ERR\"; aws s3 rm {uri_q}{flags}; \
+               elif {missing} \"$ERR\"; then \
+                 rm -f \"$ERR\"; echo 'macos-app: no appcast snapshot under {snapshot_prefix} to restore' >&2; exit 1; \
+               else cat \"$ERR\" >&2; rm -f \"$ERR\"; exit 1; fi; \
+             else cat \"$ERR\" >&2; rm -f \"$ERR\"; exit 1; fi",
+            shell_quote("application/xml; charset=utf-8"),
+            shell_quote("public, max-age=60, must-revalidate"),
+        );
+        steps.push(
+            object_store::with_s3_auth(
+                s3,
+                PlannedStep::command(
+                    format!(
+                        "snapshot live appcast → {}",
+                        s3.dest_uri(&snapshot_prefix)
+                    ),
+                    format!(
+                        "set -e; ERR=$(mktemp); \
+                         if aws s3api head-object --bucket {bucket_q} --key {live_key_q}{flags} >/dev/null 2>\"$ERR\"; then \
+                           rm -f \"$ERR\"; \
+                           aws s3 cp {uri_q} {prev_uri_q}{flags}; \
+                           aws s3 rm {none_uri_q}{flags}; \
+                         elif {missing} \"$ERR\"; then \
+                           rm -f \"$ERR\"; \
+                           aws s3 rm {prev_uri_q}{flags}; \
+                           printf '' | aws s3 cp - {none_uri_q}{flags}; \
+                           echo 'no published appcast yet — snapshot recorded absence'; \
+                         else cat \"$ERR\" >&2; rm -f \"$ERR\"; exit 1; fi"
+                    ),
+                ),
+            )
+            .with_rollback(restore_appcast.clone()),
+        );
+
         // Upload artifacts before appcast.xml so a mid-upload failure never
         // mutates the live Sparkle feed.
         let mut artifact_names = vec![dmg_name.clone()];
@@ -344,7 +410,7 @@ Sparkle orders updates by this number, so clients would never see the update\" >
         }
         artifact_names.extend(extras.iter().map(|(_, name)| name.clone()));
 
-        let mut items = Vec::with_capacity(artifact_names.len() + 1);
+        let mut items = Vec::with_capacity(artifact_names.len());
         for name in &artifact_names {
             let is_alias = aliases.contains(name) || !name.contains(&version);
             let default_cc = if is_alias {
@@ -363,29 +429,34 @@ Sparkle orders updates by this number, so clients would never see the update\" >
                 attachment: object_store::is_attachment(name),
             });
         }
-        items.push(UploadItem {
-            local_path: format!("{stage}/appcast.xml"),
-            dest_name: "appcast.xml".to_string(),
-            cache_control: Some(
-                s3.cache_control
-                    .clone()
-                    .unwrap_or_else(|| "public, max-age=60, must-revalidate".to_string()),
-            ),
-            attachment: false,
-        });
-
-        let mut publish_names = artifact_names;
-        publish_names.push("appcast.xml".to_string());
         steps.push(object_store::upload_files_step(
             s3,
             format!(
                 "publish {} → {}",
-                publish_names.join(" + "),
+                artifact_names.join(" + "),
                 s3.dest_uri(&s3.prefix)
             ),
             &s3.prefix,
             &items,
         ));
+        steps.push(
+            object_store::upload_files_step(
+                s3,
+                format!("publish appcast.xml → {}", s3.dest_uri(&s3.prefix)),
+                &s3.prefix,
+                &[UploadItem {
+                    local_path: format!("{stage}/appcast.xml"),
+                    dest_name: "appcast.xml".to_string(),
+                    cache_control: Some(
+                        s3.cache_control
+                            .clone()
+                            .unwrap_or_else(|| "public, max-age=60, must-revalidate".to_string()),
+                    ),
+                    attachment: false,
+                }],
+            )
+            .with_rollback(restore_appcast),
+        );
     } else {
         let remote_subdir = cfg
             .get("publish")

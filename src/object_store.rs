@@ -73,17 +73,17 @@ impl S3Config {
         let cache_control = get_str("cache_control")?.filter(|s| !s.trim().is_empty());
         let delete = s3.get("delete").and_then(|v| v.as_bool()).unwrap_or(false);
 
-        let archive_prefix = match get_str("archive_prefix")? {
+        let (archive_prefix, archive_secret) = match get_str("archive_prefix")? {
             Some(raw) if !raw.trim().is_empty() => {
-                let (expanded, _) = expand_secret_value(&raw, ctx, build, owner)?;
+                let (expanded, archive_secret) = expand_secret_value(&raw, ctx, build, owner)?;
                 let cleaned = clean_prefix(&expanded, owner)?;
-                (!cleaned.is_empty()).then_some(cleaned)
+                ((!cleaned.is_empty()).then_some(cleaned), archive_secret)
             }
-            _ => None,
+            _ => (None, false),
         };
 
         let mut env = Vec::new();
-        let mut secret = bucket_secret || prefix_secret || endpoint_secret;
+        let mut secret = bucket_secret || prefix_secret || endpoint_secret || archive_secret;
 
         if let Some(raw) = get_str("access_key_id")? {
             let (val, is_sec) = expand_secret_value(&raw, ctx, build, owner)?;
@@ -159,6 +159,20 @@ impl S3Config {
         }
         flags
     }
+
+    /// `--endpoint-url` / `--region` flags for `aws` CLI invocations.
+    pub fn aws_flags(&self) -> String {
+        self.endpoint_region_flags()
+    }
+}
+
+/// Attach this destination's credentials and secret flag to a local command step.
+pub fn with_s3_auth(cfg: &S3Config, mut step: PlannedStep) -> PlannedStep {
+    step = step.with_env(cfg.env.clone());
+    if cfg.secret {
+        step.secret = true;
+    }
+    step
 }
 
 /// Pre-build guard so missing `aws` CLI fails immediately rather than after a build.

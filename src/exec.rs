@@ -199,6 +199,60 @@ struct Undo {
     manual_command: Option<String>,
     target: Target,
     host: String,
+    /// Local `Command` undos run on this machine with `env`/`cwd`, even when
+    /// the service target is a remote host (S3/R2 publishes).
+    local: bool,
+    cwd: Option<String>,
+    env: Vec<(String, String)>,
+    secret: bool,
+}
+
+fn undo_from_step(step: &PlannedStep, command: String, target: &Target, host: &str) -> Undo {
+    let (local, cwd, env) = match &step.kind {
+        StepKind::Command { cwd, env, .. } => (true, cwd.clone(), env.clone()),
+        _ => (false, None, Vec::new()),
+    };
+    Undo {
+        label: step_label(step),
+        command,
+        manual_command: step.rollback_hint.clone(),
+        target: target.clone(),
+        host: host.to_string(),
+        local,
+        cwd,
+        env,
+        secret: step.secret,
+    }
+}
+
+fn undo_manual(undo: &Undo) -> String {
+    if undo.secret {
+        return "(secret rollback command hidden)".to_string();
+    }
+    crate::remote::format_manual_command(
+        &undo.target,
+        &undo.host,
+        undo.manual_command.as_deref().unwrap_or(&undo.command),
+    )
+}
+
+fn run_undo_captured(
+    undo: &Undo,
+    non_interactive: bool,
+    delays: &[std::time::Duration],
+    interrupts_before: usize,
+) -> Result<std::process::Output> {
+    if undo.local {
+        return run_local_captured(&undo.command, undo.cwd.as_ref(), &undo.env);
+    }
+    run_ssh_captured_with_retry(
+        &undo.target,
+        &undo.host,
+        &undo.command,
+        non_interactive,
+        delays,
+        interrupts_before,
+    )
 }
 
 fn step_unwind_cleanup(step: &PlannedStep, target: &Target) -> Option<String> {
@@ -239,6 +293,20 @@ pub(crate) fn forward_scrubbed_lines(bytes: &[u8], to_stderr: bool) {
             println!("{clean}");
         }
     }
+}
+
+fn run_local_captured(
+    command: &str,
+    cwd: Option<&String>,
+    env: &[(String, String)],
+) -> Result<std::process::Output> {
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c").arg(command);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    cmd.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    Ok(cmd.output()?)
 }
 
 fn run_local_with_mode(
@@ -745,14 +813,7 @@ fn unwind(
         if !json_mode {
             println!("  undo: {label}");
         }
-        let result = run_ssh_captured_with_retry(
-            &undo.target,
-            &undo.host,
-            &undo.command,
-            non_interactive,
-            &delays,
-            before,
-        );
+        let result = run_undo_captured(&undo, non_interactive, &delays, before);
         if interrupt::count() > before {
             eprintln!(
                 "\n✗ rollback abandoned during: {label} — `deliver status` says where each service stands."
@@ -760,11 +821,7 @@ fn unwind(
             unwound.abandoned = true;
             return unwound;
         }
-        let manual = crate::remote::format_manual_command(
-            &undo.target,
-            &undo.host,
-            undo.manual_command.as_deref().unwrap_or(&undo.command),
-        );
+        let manual = undo_manual(&undo);
         match result {
             Ok(out) => {
                 let ok = out.status.success();
@@ -925,24 +982,23 @@ pub fn execute_with_options(
             });
             if result.ok {
                 if let Some(undo) = &step.rollback {
-                    undoable.push(Undo {
-                        label: label.clone(),
-                        command: undo.clone(),
-                        manual_command: step.rollback_hint.clone(),
-                        target: target.clone(),
-                        host: sp.host.clone(),
-                    });
+                    undoable.push(undo_from_step(step, undo.clone(), target, &sp.host));
                 }
             } else if let Some(cleanup_cmd) = step_unwind_cleanup(step, target) {
                 // The upload step itself failed (or was interrupted) and may
                 // have left a partial file on the target — clean it up as part
-                // of rollback.
+                // of rollback. Cleanup commands are remote, even when the ship
+                // step itself is a local Command (`scp`/`rsync`).
                 undoable.push(Undo {
                     label: format!("clean up partial upload ({label})"),
                     command: cleanup_cmd,
                     manual_command: None,
                     target: target.clone(),
                     host: sp.host.clone(),
+                    local: false,
+                    cwd: None,
+                    env: Vec::new(),
+                    secret: step.secret,
                 });
             }
             // Whether the step finished or died with the keypress, the
@@ -956,6 +1012,10 @@ pub fn execute_with_options(
                             manual_command: None,
                             target: target.clone(),
                             host: sp.host.clone(),
+                            local: false,
+                            cwd: None,
+                            env: Vec::new(),
+                            secret: step.secret,
                         });
                     }
                 }
@@ -1221,7 +1281,7 @@ pub fn rollback(plan: &[ServicePlan], targets: &BTreeMap<String, Target>) -> Res
     let mut all_ok = true;
     for (sp, step) in reversible.into_iter().rev() {
         let target = &targets[&sp.target];
-        let undo = step.rollback.as_ref().unwrap();
+        let undo_cmd = step.rollback.as_ref().unwrap();
         println!(
             "  • {} → {} [{}]: {}",
             sp.service,
@@ -1229,12 +1289,9 @@ pub fn rollback(plan: &[ServicePlan], targets: &BTreeMap<String, Target>) -> Res
             sp.host,
             scrub(&step.label)
         );
-        let manual = crate::remote::format_manual_command(
-            target,
-            &sp.host,
-            step.rollback_hint.as_deref().unwrap_or(undo),
-        );
-        match run_ssh_captured_with_retry(target, &sp.host, undo, false, &delays, before) {
+        let undo = undo_from_step(step, undo_cmd.clone(), target, &sp.host);
+        let manual = undo_manual(&undo);
+        match run_undo_captured(&undo, false, &delays, before) {
             Ok(out) => {
                 let (_, _) = parse_rollback_output(&out, false);
                 if !out.status.success() {
@@ -1425,6 +1482,60 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_command_rollback_runs_with_the_step_env() {
+        let _turn = interrupt::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("local-cmd-rollback");
+        let marker = dir.join("undone");
+        let (plan, targets) = local_plan(vec![
+            PlannedStep::command("mutate", "true")
+                .with_env(vec![
+                    ("UNDO_TOKEN".into(), "from-step-env".into()),
+                    ("UNDO_MARK".into(), marker.display().to_string()),
+                ])
+                .with_rollback("test \"$UNDO_TOKEN\" = from-step-env && touch \"$UNDO_MARK\"")
+                .with_rollback_hint("touch hidden-hint"),
+            PlannedStep::command("fail", "false"),
+        ]);
+        let outcome = execute(&plan, &targets, false, None).unwrap();
+        assert!(!outcome.ok);
+        assert_eq!(outcome.failed_step.as_deref(), Some("fail"));
+        assert_eq!(outcome.rolled_back, 1);
+        assert_eq!(outcome.rollback_failed, 0);
+        assert!(
+            marker.exists(),
+            "local Command undo must run with the step env"
+        );
+
+        let _ = std::fs::remove_file(&marker);
+        assert!(rollback(&plan, &targets).unwrap());
+        assert!(
+            marker.exists(),
+            "deliver rollback must run a local Command undo with the step env"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_command_rollback_hides_the_manual_hint() {
+        let undo = Undo {
+            label: "publish appcast.xml".into(),
+            command: "aws s3 cp secret-value s3://bucket/appcast.xml".into(),
+            manual_command: Some("restore with secret-value".into()),
+            target: serde_yaml::from_str("{method: local, dir: .}").unwrap(),
+            host: "localhost".into(),
+            local: true,
+            cwd: None,
+            env: Vec::new(),
+            secret: true,
+        };
+        assert_eq!(undo_manual(&undo), "(secret rollback command hidden)");
+        let mut visible = undo;
+        visible.secret = false;
+        let shown = undo_manual(&visible);
+        assert!(shown.contains("restore with secret-value"), "{shown}");
     }
 }
 
